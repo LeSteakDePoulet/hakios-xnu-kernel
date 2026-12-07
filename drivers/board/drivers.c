@@ -52,6 +52,12 @@ touch_controller_init(void)
 		} else {
 			hakios_say("touch: this board's FocalTech FT5x06-family touch screen has no driver in this kernel (CONFIG_TOUCH_FT5X06)\n");
 		}
+	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_STM_FTS)) {
+		if (CONFIG_TOUCH_STM_FTS) {
+			hakios_stm_fts_init();
+		} else {
+			hakios_say("touch: this board's STMicro FTS touch screen has no driver in this kernel (CONFIG_TOUCH_STM_FTS)\n");
+		}
 	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_GOODIX)) {
 		if (CONFIG_TOUCH_GOODIX) {
 			hakios_goodix_init();
