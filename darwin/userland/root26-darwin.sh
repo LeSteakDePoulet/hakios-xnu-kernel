@@ -632,6 +632,7 @@ F=$IOS/flashboot-tree
 rm -rf "$F"
 mkdir -p "$F/sbin" "$F/hakios" "$F/dev" "$F/flash"
 cp "$OBJ/stage0" "$F/sbin/launchd"
+"$LDID" -Cadhoc -S "$F/sbin/launchd"
 python3 "$IOS_REPO/tools/apfs/mkapfs.py" -o "$IOS/flashboot.apfs" Boot="$F" | tail -1
 # (said again last: the warning above scrolls by in the middle of the build, and an image without the GPU's firmware
 # boots to the software renderer, a run's worth of measurements of nothing)

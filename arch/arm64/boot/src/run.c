@@ -95,7 +95,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 		resident_rd_size = pi.resident_rd;
 	}
-	if (resident_rd_size != 0) {
+	if (pi.flashboot_size != 0) {
+		rd1_pa = rd_pa + rd_size;
+		rd1_size = (pi.flashboot_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
+	} else if (resident_rd_size != 0) {
 		uint64_t res_pa = phys_base + RESIDENT_RD_OFFSET;
 		uint64_t res_size = (resident_rd_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 
@@ -142,7 +145,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		memcpy((void *)rd_pa, pi.ramdisk, pi.ramdisk_size);
 		print("ramdisk at pa %x size %x\n", rd_pa, rd_size);
 	}
-	if (rd1_size != 0) {
+	if (pi.flashboot_size != 0) {
+		memset((void *)rd1_pa, 0, rd1_size);
+		memcpy((void *)rd1_pa, pi.flashboot, pi.flashboot_size);
+		print("flashboot at pa %x size %x: it is the root (md0), the payload ramdisk is md1\n", rd1_pa, rd1_size);
+	} else if (rd1_size != 0) {
 		print("resident image at pa %x size %x: it is the root (md0), the payload ramdisk is md1\n", rd1_pa, rd1_size);
 	}
 
@@ -711,16 +718,22 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		 * so everything it owns must be written back to RAM first: clean
 		 * every allocated region in the memory map, then this stack again.
 		 */
-		map_size = sizeof(map_buf);
-		if (!EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
-			for (uint64_t off = 0; off < map_size; off += desc_size) {
-				efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
-				/* loader/boot-services/runtime code and data, ACPI tables; XNU's own window is handled below */
-				if (d->phys_start >= win_base && d->phys_start < win_base + win_size) {
-					continue;
-				}
-				if ((d->type >= 1 && d->type <= 6) || d->type == 9 || d->type == 10) {
-					clean_dcache(d->phys_start, d->phys_start + (d->pages << 12));
+		if (kernel_mpidr == this_mpidr) {
+			map_size = sizeof(map_buf);
+			if (!EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+				for (uint64_t off = 0; off < map_size; off += desc_size) {
+					efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
+					/* loader/boot-services/runtime code and data, ACPI tables; XNU's own window is handled below */
+					if (d->phys_start >= win_base && d->phys_start < win_base + win_size) {
+						continue;
+					}
+					/* Skip low DDR regions (e.g. TZ/IPC SHM on Mu-Silicium UEFI) that fault on dc cvac */
+					if (d->phys_start < 0x9BC00000ULL) {
+						continue;
+					}
+					if ((d->type >= 1 && d->type <= 6) || d->type == 9 || d->type == 10) {
+						clean_dcache(d->phys_start, d->phys_start + (d->pages << 12));
+					}
 				}
 			}
 		}

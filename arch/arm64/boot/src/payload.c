@@ -7,6 +7,8 @@ struct payload_info {
 	uint32_t kernel_size;
 	const uint8_t *ramdisk;
 	uint32_t ramdisk_size;
+	const uint8_t *flashboot;
+	uint32_t flashboot_size;
 	const char *cmdline;
 	uint64_t checkpoint;
 	uint64_t forced_base;
@@ -205,8 +207,11 @@ parse_payload(struct payload_info *pi, int verbose)
 			return payload_damaged(pi);
 		}
 		if (str_eq(name, "ramdisk")) {
-			pi->ramdisk = p + sizeof(*e);             /* becomes /dev/md0, the root device */
+			pi->ramdisk = p + sizeof(*e);             /* becomes /dev/md0, or /dev/md1 when flashboot is present */
 			pi->ramdisk_size = e->size;
+		} else if (str_eq(name, "flashboot")) {
+			pi->flashboot = p + sizeof(*e);
+			pi->flashboot_size = e->size;
 		} else if (str_eq(name, "kernel")) {
 			pi->kernel = p + sizeof(*e);
 			pi->kernel_size = e->size;
