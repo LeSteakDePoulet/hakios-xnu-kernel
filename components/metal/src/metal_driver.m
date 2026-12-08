@@ -1724,6 +1724,145 @@ rw_register_linked(id linked, NSData *stage_air, NSString *label)
 	return count > 0 ? registered : nil;
 }
 
+
+static BOOL
+rw_format_block(NSUInteger fmt, unsigned *bw, unsigned *bh, unsigned *bytes)
+{
+	switch (fmt) {
+	case 1: case 10: case 11: case 12: case 13: case 14: case 253:
+		*bw = 1; *bh = 1; *bytes = 1; return YES;
+	case 20: case 22: case 23: case 24: case 25: case 30: case 31: case 32: case 33: case 34:
+	case 40: case 41: case 42: case 43: case 250:
+		*bw = 1; *bh = 1; *bytes = 2; return YES;
+	case 53: case 54: case 55: case 60: case 62: case 63: case 64: case 65:
+	case 70: case 71: case 72: case 73: case 74: case 80: case 81:
+	case 90: case 91: case 92: case 93: case 94: case 252:
+		*bw = 1; *bh = 1; *bytes = 4; return YES;
+	case 103: case 104: case 105: case 110: case 112: case 113: case 114: case 115: case 260:
+		*bw = 1; *bh = 1; *bytes = 8; return YES;
+	case 123: case 124: case 125:
+		*bw = 1; *bh = 1; *bytes = 16; return YES;
+	/* ASTC LDR / sRGB / HDR */
+	case 186: case 204: case 222: *bw = 4; *bh = 4; *bytes = 16; return YES;
+	case 187: case 205: case 223: *bw = 5; *bh = 4; *bytes = 16; return YES;
+	case 188: case 206: case 224: *bw = 5; *bh = 5; *bytes = 16; return YES;
+	case 189: case 207: case 225: *bw = 6; *bh = 5; *bytes = 16; return YES;
+	case 190: case 208: case 226: *bw = 6; *bh = 6; *bytes = 16; return YES;
+	case 192: case 210: case 228: *bw = 8; *bh = 5; *bytes = 16; return YES;
+	case 193: case 211: case 229: *bw = 8; *bh = 6; *bytes = 16; return YES;
+	case 194: case 212: case 230: *bw = 8; *bh = 8; *bytes = 16; return YES;
+	case 195: case 213: case 231: *bw = 10; *bh = 5; *bytes = 16; return YES;
+	case 196: case 214: case 232: *bw = 10; *bh = 6; *bytes = 16; return YES;
+	case 197: case 215: case 233: *bw = 10; *bh = 8; *bytes = 16; return YES;
+	case 198: case 216: case 234: *bw = 10; *bh = 10; *bytes = 16; return YES;
+	case 199: case 217: case 235: *bw = 12; *bh = 10; *bytes = 16; return YES;
+	case 200: case 218: case 236: *bw = 12; *bh = 12; *bytes = 16; return YES;
+	default:
+		*bw = 1; *bh = 1; *bytes = 4; return YES;
+	}
+}
+
+static void
+rw_tight_level(NSUInteger width, NSUInteger height, NSUInteger levels,
+	       unsigned bw, unsigned bh, unsigned bytes, NSUInteger level,
+	       NSUInteger *offset, NSUInteger *rowBytes, NSUInteger *rows)
+{
+	NSUInteger at = 0;
+	for (NSUInteger l = 0; l < levels; l++) {
+		const NSUInteger w = MAX(width >> l, (NSUInteger)1);
+		const NSUInteger h = MAX(height >> l, (NSUInteger)1);
+		const NSUInteger row = (w + bw - 1) / bw * bytes;
+		const NSUInteger down = (h + bh - 1) / bh;
+		if (l == level) {
+			*offset = at;
+			*rowBytes = row;
+			*rows = down;
+			return;
+		}
+		at += row * down;
+	}
+	*offset = at;
+	*rowBytes = 0;
+	*rows = 0;
+}
+
+@interface HakiosMetalTextureLayout : NSObject {
+	unsigned _blockW, _blockH, _bytes;
+	NSUInteger _width, _height, _levels;
+}
+- (instancetype)initWithDescriptor:(MTLTextureDescriptor *)descriptor blockW:(unsigned)bw blockH:(unsigned)bh bytes:(unsigned)bytes;
+@end
+
+struct rw_watermark { uint64_t a, b; };
+
+@implementation HakiosMetalTextureLayout
+- (instancetype)initWithDescriptor:(MTLTextureDescriptor *)descriptor blockW:(unsigned)bw blockH:(unsigned)bh bytes:(unsigned)bytes
+{
+	self = [super init];
+	if (self != nil) {
+		_blockW = bw;
+		_blockH = bh;
+		_bytes = bytes;
+		_width = [descriptor width];
+		_height = [descriptor height];
+		_levels = MAX([descriptor mipmapLevelCount], (NSUInteger)1);
+	}
+	return self;
+}
+
+- (NSUInteger)size
+{
+	NSUInteger offset, row, rows;
+	rw_tight_level(_width, _height, _levels, _blockW, _blockH, _bytes, _levels, &offset, &row, &rows);
+	return offset;
+}
+
+- (NSUInteger)alignment { return 64; }
+- (void)initializeTextureMemory:(void *)memory { (void)memory; }
+- (void)finalizeTextureMemory:(void *)memory { (void)memory; }
+
+- (struct rw_watermark)watermark
+{
+	struct rw_watermark w = { 0, 0 };
+	return w;
+}
+
+- (void)copyFromLinearBytes:(const void *)linear linearOffset:(NSUInteger)linearOffset
+	  linearBytesPerRow:(NSUInteger)linearBytesPerRow linearBytesPerImage:(NSUInteger)linearBytesPerImage
+	    toTextureMemory:(void *)memory textureSlice:(NSUInteger)slice textureLevel:(NSUInteger)level
+	      textureRegion:(MTLRegion)region
+{
+	NSUInteger offset, pitch, down;
+	(void)linearBytesPerImage;
+	if (slice != 0 || level >= _levels || region.origin.z != 0 || region.size.depth != 1) return;
+	rw_tight_level(_width, _height, _levels, _blockW, _blockH, _bytes, level, &offset, &pitch, &down);
+	NSUInteger at = offset + (region.origin.y / _blockH) * pitch + (region.origin.x / _blockW) * _bytes;
+	NSUInteger rowBytes = (region.size.width + _blockW - 1) / _blockW * _bytes;
+	NSUInteger rows = (region.size.height + _blockH - 1) / _blockH;
+	for (NSUInteger r = 0; r < rows; r++) {
+		memcpy((uint8_t *)memory + at + r * pitch,
+		       (const uint8_t *)linear + linearOffset + r * linearBytesPerRow, rowBytes);
+	}
+}
+
+- (void)copyFromTextureMemory:(const void *)memory textureSlice:(NSUInteger)slice textureLevel:(NSUInteger)level
+		textureRegion:(MTLRegion)region toLinearBytes:(void *)linear linearOffset:(NSUInteger)linearOffset
+	    linearBytesPerRow:(NSUInteger)linearBytesPerRow linearBytesPerImage:(NSUInteger)linearBytesPerImage
+{
+	NSUInteger offset, pitch, down;
+	(void)linearBytesPerImage;
+	if (slice != 0 || level >= _levels || region.origin.z != 0 || region.size.depth != 1) return;
+	rw_tight_level(_width, _height, _levels, _blockW, _blockH, _bytes, level, &offset, &pitch, &down);
+	NSUInteger at = offset + (region.origin.y / _blockH) * pitch + (region.origin.x / _blockW) * _bytes;
+	NSUInteger rowBytes = (region.size.width + _blockW - 1) / _blockW * _bytes;
+	NSUInteger rows = (region.size.height + _blockH - 1) / _blockH;
+	for (NSUInteger r = 0; r < rows; r++) {
+		memcpy((uint8_t *)linear + linearOffset + r * linearBytesPerRow,
+		       (const uint8_t *)memory + at + r * pitch, rowBytes);
+	}
+}
+@end
+
 @implementation HakiosMetalDevice
 
 + (void)load
@@ -2364,12 +2503,11 @@ static NSData *rw_function_air(id function);
 - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
 			isHeapOrBufferBacked:(BOOL)backed
 {
-	(void)descriptor;
+	unsigned bw = 1, bh = 1, bytes = 4;
 	(void)backed;
-	RW_ONCE("hakiosmetal: a texture layout was asked for and this driver has none to give; "
-		"CoreAnimation sizes a surface with it before any texture exists, and nil is the "
-		"answer until a boot says nil is not tolerated\n");
-	return nil;
+	if (descriptor == nil) return nil;
+	rw_format_block([descriptor pixelFormat], &bw, &bh, &bytes);
+	return [[HakiosMetalTextureLayout alloc] initWithDescriptor:descriptor blockW:bw blockH:bh bytes:bytes];
 }
 
 /*

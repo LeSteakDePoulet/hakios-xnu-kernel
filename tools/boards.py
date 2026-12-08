@@ -562,7 +562,7 @@ def bluetooth_problems(where, bt, problems):
         problems.add(where, 'uart_pins (CTS RTS TX RX) and sw_ctrl are five distinct TLMM pins, 0 to 255')
     if not 1 <= bt['uart_function'] <= 15:
         problems.add(where, 'uart_function is a TLMM alternate function, 1 to 15')
-    if not 0 < bt['enable_ppid'] <= 0xfff or bt['enable_ppid'] & 0xff < 0x88:
+    if not 0 < bt['enable_ppid'] <= 0xfff or (bt['enable_ppid'] >= 0x100 and bt['enable_ppid'] & 0xff < 0x88):
         problems.add(where, 'enable_ppid is a PMIC GPIO PPID (sid << 8 | base >> 8)')
     names = bt['supplies'] + [bt['rf_clock']]
     if not 1 <= len(bt['supplies']) <= 8 or len(names) != len(set(names)) or any(not re.fullmatch(r'[A-Za-z0-9_]{1,8}', n) for n in names):

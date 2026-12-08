@@ -709,25 +709,18 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	flush_log();
 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
 	wdt_set_ms(60000);
-
+	print("handoff[1]: after wdt\n");
 	/* --- hand off (UEFI is left resident, see loader_save_ctx) ------------ */
 	if (loader_save_ctx() == 0) {
-		/*
-		 * On real hardware (under the Qualcomm hypervisor) dirty data-cache
-		 * lines do not survive the MMU-off round trip. UEFI stays resident,
-		 * so everything it owns must be written back to RAM first: clean
-		 * every allocated region in the memory map, then this stack again.
-		 */
+		print("handoff[2]: after loader_save_ctx\n");
 		if (kernel_mpidr == this_mpidr) {
 			map_size = sizeof(map_buf);
 			if (!EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
 				for (uint64_t off = 0; off < map_size; off += desc_size) {
 					efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
-					/* loader/boot-services/runtime code and data, ACPI tables; XNU's own window is handled below */
 					if (d->phys_start >= win_base && d->phys_start < win_base + win_size) {
 						continue;
 					}
-					/* Skip low DDR regions (e.g. TZ/IPC SHM on Mu-Silicium UEFI) that fault on dc cvac */
 					if (d->phys_start < 0x9BC00000ULL) {
 						continue;
 					}
@@ -737,9 +730,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				}
 			}
 		}
+		print("handoff[3]: after map clean_dcache\n");
 		uint64_t sp_now = (uint64_t)(uintptr_t)__builtin_frame_address(0);
 		clean_dcache(sp_now - 0x2000, sp_now + 0x2000);
 		flush_dcache(phys_base, top);
+		print("handoff[4]: after flush_dcache, calling other_cpu\n");
+		flush_log();
 		if (checkpoint == CHECKPOINT_SELFTEST) {
 			/* Do not enter the kernel at all: exercise only the return path. */
 			jump_to_kernel((uint64_t)(uintptr_t)&loader_return_stub, 0);

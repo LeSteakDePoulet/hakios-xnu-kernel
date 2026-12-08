@@ -25,6 +25,12 @@
 #include "kernel.h"
 #include "board.h"
 #include "battery_core.h"
+static vm_offset_t bat_tlmm;
+#define HAKIOS_TLMM bat_tlmm
+#include "mmio.h"
+#include "time.h"
+#include "tlmm.h"
+#include "i2c_gpio.h"
 /* what is said goes to the loader's log as it is said, and to the kernel's (board/log.h) */
 #include "log.h"
 #define printf hakios_say
@@ -460,6 +466,128 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 }
 
+
+/* ---- MAX77705 I2C fuel gauge (Samsung Galaxy S20 FE / r8q, QUPv3 SE0 gpio28 SDA / gpio29 SCL) ------------ */
+
+#define MAX77705_FG_ADDR        0x36
+#define MAX77705_CHG_ADDR       0x69
+#define MAX77705_REG_REPCAP     0x05
+#define MAX77705_REG_REPSOC     0x06
+#define MAX77705_REG_TEMP       0x08
+#define MAX77705_REG_VCELL      0x09
+#define MAX77705_REG_AVGCURR    0x0B
+#define MAX77705_REG_FULLCAP    0x10
+#define MAX77705_REG_CYCLES     0x17
+#define MAX77705_REG_CHG_INT_OK 0xB1
+
+static bool
+max77705_read16(struct i2c_gpio *bus, uint8_t addr, uint8_t reg, uint16_t *out)
+{
+	uint8_t lo, hi;
+
+	if (!i2c_gpio_take(bus)) {
+		unsigned clocks = 0;
+		i2c_gpio_unwedge(bus, &clocks);
+		if (!i2c_gpio_take(bus)) return false;
+	}
+	i2c_gpio_start(bus);
+	bool ok = i2c_gpio_write(bus, (uint8_t)(addr << 1)) &&
+	          i2c_gpio_write(bus, reg);
+	if (ok) {
+		i2c_gpio_start(bus);
+		ok = i2c_gpio_write(bus, (uint8_t)((addr << 1) | 1));
+	}
+	if (ok) {
+		lo = i2c_gpio_read(bus, true);
+		hi = i2c_gpio_read(bus, false);
+		*out = (uint16_t)lo | ((uint16_t)hi << 8);
+	}
+	i2c_gpio_stop(bus);
+	i2c_gpio_give_back(bus);
+	return ok;
+}
+
+static bool
+max77705_read8(struct i2c_gpio *bus, uint8_t addr, uint8_t reg, uint8_t *out)
+{
+	if (!i2c_gpio_take(bus)) return false;
+	i2c_gpio_start(bus);
+	bool ok = i2c_gpio_write(bus, (uint8_t)(addr << 1)) &&
+	          i2c_gpio_write(bus, reg);
+	if (ok) {
+		i2c_gpio_start(bus);
+		ok = i2c_gpio_write(bus, (uint8_t)((addr << 1) | 1));
+	}
+	if (ok) {
+		*out = i2c_gpio_read(bus, false);
+	}
+	i2c_gpio_stop(bus);
+	i2c_gpio_give_back(bus);
+	return ok;
+}
+
+static void
+max77705_battery_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	struct i2c_gpio bus = { .sda = 28, .scl = 29 };
+
+	bat_tlmm = ml_io_map(hakios_board()->pins.tlmm, 0x100000);
+	if (bat_tlmm == 0) {
+		printf("battery: max77705: ml_io_map(pins) failed\n");
+		return;
+	}
+	for (unsigned tick = 0;; tick++) {
+		uint16_t soc_raw = 0, vcell_raw = 0, temp_raw = 0, curr_raw = 0, full_raw = 0, rep_raw = 0, cyc_raw = 0;
+		uint8_t chg_ok = 0;
+		bool ok = max77705_read16(&bus, MAX77705_FG_ADDR, MAX77705_REG_REPSOC, &soc_raw) &&
+		          max77705_read16(&bus, MAX77705_FG_ADDR, MAX77705_REG_VCELL, &vcell_raw);
+		if (ok) {
+			(void)max77705_read16(&bus, MAX77705_FG_ADDR, MAX77705_REG_TEMP, &temp_raw);
+			(void)max77705_read16(&bus, MAX77705_FG_ADDR, MAX77705_REG_AVGCURR, &curr_raw);
+			(void)max77705_read16(&bus, MAX77705_FG_ADDR, MAX77705_REG_FULLCAP, &full_raw);
+			(void)max77705_read16(&bus, MAX77705_FG_ADDR, MAX77705_REG_REPCAP, &rep_raw);
+			(void)max77705_read16(&bus, MAX77705_FG_ADDR, MAX77705_REG_CYCLES, &cyc_raw);
+			bool has_chg = max77705_read8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_INT_OK, &chg_ok);
+
+			int32_t pct100 = (int32_t)(((uint64_t)soc_raw * 10000ULL) >> 8) / 100;
+			if (pct100 < 0) pct100 = 0;
+			if (pct100 > 10000) pct100 = 10000;
+			int32_t v_uv = (int32_t)(((uint64_t)vcell_raw * 78125ULL) / 1000ULL);
+			int32_t i_ua = (int32_t)((int64_t)(int16_t)curr_raw * 15625LL / 100LL);
+			int32_t t100 = (int32_t)((int64_t)(int16_t)temp_raw * 100LL / 256LL);
+			int32_t external = (i_ua > 20000) || (has_chg && (chg_ok & 0x60) != 0) ? 1 : 0;
+			int32_t status = !external ? 2 : (pct100 >= 9950 && i_ua < 50000) ? 4 : 1;
+
+			struct hakios_battery_state st = {
+				.size = sizeof(st),
+				.percent_hundredths = pct100,
+				.voltage_uv = v_uv,
+				.current_ua = i_ua,
+				.temperature_hundredths = t100,
+				.present = 1,
+				.external = external,
+				.status = status,
+				.charge_uah = (int32_t)rep_raw * 500,
+				.full_uah = (int32_t)full_raw * 500,
+				.design_uah = 4500000,
+				.cycles = (int32_t)(cyc_raw / 100),
+				.usb_type = external ? 2 : 0,
+				.usb_voltage_uv = external ? 5000000 : 0,
+				.usb_current_ua = external ? 2000000 : 0,
+			};
+			hakios_battery_report(&st);
+			if (tick % 12 == 0) {
+				printf("battery: max77705: SOC=%d.%02d%% V=%d mV I=%d mA T=%d.%02d C ext=%d chg_ok=%#x\n",
+				    pct100 / 100, pct100 % 100, v_uv / 1000, i_ua / 1000, t100 / 100,
+				    (t100 < 0 ? -t100 : t100) % 100, external, chg_ok);
+			}
+		} else if (tick % 12 == 0) {
+			printf("battery: max77705: I2C read failed (gpio28/29 addr 0x36)\n");
+		}
+		delay_for_interval(5000, NSEC_PER_MSEC);
+	}
+}
+
 void
 hakios_battery_init(void)
 {
@@ -468,8 +596,12 @@ hakios_battery_init(void)
 	vm_offset_t page;
 	thread_t thread;
 
-	if (!hakios_board_has(HAKIOS_HAS_BATTERY_UEFI)) return;
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
+	if (!hakios_board_has(HAKIOS_HAS_BATTERY_UEFI)) {
+		printf("battery: starting max77705 I2C fuel gauge poller (gpio28/29, 0x36)\n");
+		if (kernel_thread_start(max77705_battery_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+		return;
+	}
 	PE_parse_boot_argn("battery_shown", &battery_shown_override, sizeof(battery_shown_override));
 	/* battery_shared_pa=ADDRESS: the page the loader shares the charger's state in (the loader gives it) */
 	if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {

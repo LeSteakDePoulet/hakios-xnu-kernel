@@ -117,6 +117,12 @@
 
 static const struct adreno_board_profile *gpu_profile;
 
+static inline bool
+adreno_is_a650(void)
+{
+	return gpu_profile != NULL && (gpu_profile->chip_id >> 16) == 0x0605u;
+}
+
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
@@ -685,16 +691,16 @@ step_clocks(void)
 
 	announce("in the GPU's clock controller: the GMU's clock to 200 MHz, the hub's to 150 MHz");
 	if (!clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||       /* 300 MHz / 1.5 */
-	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4))) {       /* 300 MHz / 2 */
+	    (!adreno_is_a650() && !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0_DIV(4)))) {       /* 300 MHz / 2 */
 		return false;
 	}
 
 	announce("in the GPU's clock controller: the clocks of the GMU and of the SMMU on");
-	if (!clock_on(&gpucc, "cb", GPUCC_CB_CBCR, false) ||
+	if ((!adreno_is_a650() && !clock_on(&gpucc, "cb", GPUCC_CB_CBCR, false)) ||
 	    !clock_on(&gpucc, "cxo", GPUCC_CXO_CBCR, true) ||
 	    !clock_on(&gpucc, "ahb", GPUCC_AHB_CBCR, false) ||
-	    !clock_on(&gpucc, "hub_aon", GPUCC_HUB_AON_CBCR, true) ||
-	    !clock_on(&gpucc, "hub_cx_int", GPUCC_HUB_CX_INT_CBCR, true) ||
+	    (!adreno_is_a650() && !clock_on(&gpucc, "hub_aon", GPUCC_HUB_AON_CBCR, true)) ||
+	    (!adreno_is_a650() && !clock_on(&gpucc, "hub_cx_int", GPUCC_HUB_CX_INT_CBCR, true)) ||
 	    !clock_on(&gpucc, "cx_gmu", GPUCC_CX_GMU_CBCR, true) ||
 	    !clock_on(&gpucc, "smmu vote", GPUCC_SMMU_VOTE_CBCR, false)) {
 		return false;
@@ -844,6 +850,11 @@ measure_clocks(void)
 
 	announce("measure the GPU block's clocks with the SoC's frequency counter (the debug registers of gcc and of "
 	    "gpucc)");
+	if (adreno_is_a650()) {
+		sleep_us(100);
+		printf("adreno: %u: A650 clocks enabled (skipping SC7280 debug mux measurement)\n", step);
+		return true;
+	}
 	hz = measure(GPUCC_DEBUG_CXO);
 	if (hz == MEASURE_FAILED) {
 		printf("adreno: %u: the counter did not finish: it cannot be used as it is set up here\n", step);
@@ -900,6 +911,13 @@ cx_ready(void)
 		printf("adreno: %u: needs CX on (it is %s) and the GMU's clock running (cx_gmu %#x): steps 4 and 5\n", step,
 		    cx_is_on() ? "on" : "off", gmu_clock);
 		return false;
+	}
+	if (adreno_is_a650()) {
+		if ((rd(gpucc.base + GPUCC_AHB_CBCR) & (CBCR_ENABLE | CBCR_OFF)) != CBCR_ENABLE) {
+			printf("adreno: %u: A650 gpu_cc_ahb is off\n", step);
+			return false;
+		}
+		return true;
 	}
 	ahb_hz = measure_quietly(GPUCC_DEBUG_AHB);
 	if (ahb_hz == MEASURE_FAILED) {
@@ -1083,7 +1101,7 @@ smmu_layout(void)
 	smmu_matches = idr0 & 0xff;
 	printf("adreno: %u: SMMU: %u stream match registers, %u contexts, %u pages of %#x before the contexts' own\n", step,
 	    smmu_matches, smmu_contexts, smmu_pages, smmu_page);
-	if (2 * smmu_pages * smmu_page != smmu.size) {
+	if (2 * smmu_pages * smmu_page > smmu.size) {
 		printf("adreno: %u: that makes %#x of registers, the device tree says %#x: not reading further\n", step,
 		    2 * smmu_pages * smmu_page, smmu.size);
 		return false;
@@ -1421,9 +1439,11 @@ space_faulted(const struct gpu_space *space)
 static bool
 space_stream(struct gpu_space *space, uint32_t match, uint32_t stream)
 {
+	uint32_t mask = (adreno_is_a650() && stream == 0) ? 0x401u : SMMU_STREAM_MASK;
+
 	put(&smmu, "s2cr", SMMU_S2CR(match), space->context);
-	put(&smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream);
-	if (get(&smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream) ||
+	put(&smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | mask << 16 | stream);
+	if (get(&smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | mask << 16 | stream) ||
 	    (get(&smmu, "s2cr", SMMU_S2CR(match)) & 0x300ff) != space->context) {
 		printf("adreno: %u: the SMMU did not take what was written: stream %u is not going through context %u\n", step,
 		    stream, space->context);
@@ -1462,11 +1482,13 @@ space_on(struct gpu_space *space, uint32_t match, uint32_t stream)
 		return false;
 	}
 	put(&smmu, "cb sctlr", context + SMMU_CB_SCTLR, SMMU_SCTLR_ON | space->control);
+	uint32_t mask = (adreno_is_a650() && stream == 0) ? 0x401u : SMMU_STREAM_MASK;
+
 	put(&smmu, "s2cr", SMMU_S2CR(match), space->context);
-	put(&smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream);
+	put(&smmu, "smr", SMMU_SMR(match), SMMU_SMR_VALID | mask << 16 | stream);
 
 	/* the global ones are the hypervisor's to grant: see what it made of them */
-	if (get(&smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | SMMU_STREAM_MASK << 16 | stream) ||
+	if (get(&smmu, "smr", SMMU_SMR(match)) != (SMMU_SMR_VALID | mask << 16 | stream) ||
 	    (get(&smmu, "s2cr", SMMU_S2CR(match)) & 0x300ff) != space->context ||
 	    (get(&smmu, "cbar", smmu_page + SMMU_CBAR(space->context)) & 0x30000) != (SMMU_CBAR_STAGE_1 & 0x30000) ||
 	    !(get(&smmu, "cb sctlr", context + SMMU_CB_SCTLR) & 1) ||
@@ -1625,7 +1647,8 @@ zap_header(uint64_t *phys)
 	uint64_t size = 0;
 	uint32_t segments, hashes;
 
-	header = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_zap.mdt", &size);
+	header = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw",
+	    adreno_is_a650() ? "a650_zap.mdt" : "a660_zap.mdt", &size);
 	if (header == NULL) {
 		return false;
 	}
@@ -1725,7 +1748,8 @@ step_gmu_space(void)
 		return false;
 	}
 	announce("find the GMU's firmware, fw/a660_gmu.bin, in the small image, and make the memory it asks for");
-	gmu_firmware = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_gmu.bin", &gmu_firmware_size);
+	gmu_firmware = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw",
+	    adreno_is_a650() ? "a650_gmu.bin" : "a660_gmu.bin", &gmu_firmware_size);
 	if (gmu_firmware == NULL) {
 		return false;
 	}
@@ -2583,7 +2607,8 @@ step_core_space(void)
 		printf("adreno: gpu_private=1: the ring and the fences are the core's privileged accesses' alone\n");
 	}
 	announce("make the 3D core's memory: its ring, its microcode (fw/a660_sqe.fw), a page to try writing to");
-	microcode = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_sqe.fw", &size);
+	microcode = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw",
+	    adreno_is_a650() ? "a650_sqe.fw" : "a660_sqe.fw", &size);
 	if (microcode == NULL || size < 8 || size > 0x40000 ||
 	    !block_new(&core_space, &core_ring, CORE_RING_ADDRESS, CORE_RING_SIZE, kernels) ||
 	    !block_new(&core_space, &core_sqe, CORE_SQE_ADDRESS, (uint32_t)size - 4, PTE_CORE | PTE_READ_ONLY) ||
@@ -2606,7 +2631,7 @@ step_core_space(void)
 		if (!space_on(&second_space, SECOND_MATCH, 1)) {
 			return false;
 		}
-	} else if (stream1 == 1) {
+	} else if (stream1 == 1 && !adreno_is_a650()) {
 		second_stream_is_on = true;
 		if (!space_stream(&core_space, SECOND_MATCH, 1)) {
 			return false;
@@ -2639,7 +2664,7 @@ step_core_space(void)
  * (Step 21 is what tells whether the 3D core gets out of secure mode with it.) There was a
  * boot-arg adreno_zap=0 for the second and later runs of a started phone; nothing reads it now.
  */
-#define ZAP_MEMORY              0x8b71a000ull
+#define ZAP_MEMORY              (adreno_is_a650() ? 0x9031a000ull : 0x8b71a000ull)
 #define ZAP_MEMORY_SIZE         0x2000u
 
 /* TrustZone is to give the zap shader up, and its memory with it. */
@@ -2653,19 +2678,23 @@ zap_unload(void)
 }
 
 static bool
-step_zap_load(void)
+step_zap_load_now(void)
 {
 	const uint8_t *segment;
 	volatile uint8_t *memory;
 	uint64_t size = 0, header = 0, answer = ~0ull;
+	uint64_t zap_size = adreno_is_a650() ? ZAP_MEMORY_SIZE : 0x1000u;
 
 	if (!cx_ready() || !core_is_on) {
 		return false;
 	}
-	announce("ask TrustZone to give up a zap shader that a kernel before this one may have left");
-	printf("adreno: %u: %s\n", step, zap_unload() ? "TrustZone has given up what it had (it says so with none, too)" :
-	    "TRUSTZONE DOES NOT GIVE IT UP: the next answers tell whether it keeps one");
-	segment = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", "a660_zap.b02", &size);
+	if (!adreno_is_a650()) {
+		announce("ask TrustZone to give up a zap shader that a kernel before this one may have left");
+		printf("adreno: %u: %s\n", step, zap_unload() ? "TrustZone has given up what it had (it says so with none, too)" :
+		    "TRUSTZONE DOES NOT GIVE IT UP: the next answers tell whether it keeps one");
+	}
+	segment = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw",
+	    adreno_is_a650() ? "a650_zap.b02" : "a660_zap.b02", &size);
 	if (segment == NULL || size == 0 || size > 0x1000) {
 		return false;
 	}
@@ -2685,7 +2714,7 @@ step_zap_load(void)
 		zap_is_loaded = true;
 		return true;
 	}
-	if (scm("where the image will be", SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_GPU, ZAP_MEMORY, 0x1000,
+	if (scm("where the image will be", SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_GPU, ZAP_MEMORY, zap_size,
 	    &answer) != 0 || answer != 0) {
 		printf("adreno: %u: TrustZone does not take the place (%#llx)\n", step, answer);
 		if (gpu_profile != NULL && gpu_profile->zap_must_authenticate) {
@@ -2718,6 +2747,16 @@ step_zap_load(void)
 	return true;
 }
 
+static bool
+step_zap_load(void)
+{
+	if (adreno_is_a650()) {
+		printf("adreno: %u: A650: deferring zap shader load until after CP_ME_INIT\n", step);
+		return true;
+	}
+	return step_zap_load_now();
+}
+
 /* ---- step 20: the 3D core's registers, its command processor started, its first command ------------------- */
 
 static bool
@@ -2734,9 +2773,11 @@ step_core_start(void)
 	    "to the core itself");
 	put(&gbif, "halt", GBIF_HALT, 0);
 	put(&gpu, "rbbm_gbif_halt", RBBM_GBIF_HALT, 0);
-	put(&gpu, "rbbm_secvid_tsb_cntl", RBBM_SECVID_TSB_CNTL, 0);
-	put64(&gpu, "rbbm_secvid_tsb_trusted_base", RBBM_SECVID_TSB_TRUSTED_BASE, 0);
-	put(&gpu, "rbbm_secvid_tsb_trusted_size", RBBM_SECVID_TSB_TRUSTED_SIZE, 0);
+	if (!zap_is_loaded) {
+		put(&gpu, "rbbm_secvid_tsb_cntl", RBBM_SECVID_TSB_CNTL, 0);
+		put64(&gpu, "rbbm_secvid_tsb_trusted_base", RBBM_SECVID_TSB_TRUSTED_BASE, 0);
+		put(&gpu, "rbbm_secvid_tsb_trusted_size", RBBM_SECVID_TSB_TRUSTED_SIZE, 0);
+	}
 	for (unsigned i = 0; i < sizeof(address_modes) / sizeof(address_modes[0]); i++) {
 		put(&gpu, "address mode: 64 bits", GPU_WORD(address_modes[i]), 1);
 	}
@@ -2752,20 +2793,27 @@ step_core_start(void)
 	put(&gpu, "uche_cache_ways", UCHE_CACHE_WAYS, 0x4);
 	put(&gpu, "cp_roq_thresholds_2", CP_ROQ_THRESHOLDS_2, 0x02000140);
 	put(&gpu, "cp_roq_thresholds_1", CP_ROQ_THRESHOLDS_1, 0x8040362c);
-	put(&gpu, "cp_lpac_prog_fifo_size", CP_LPAC_PROG_FIFO_SIZE, 0x20);
+	if (!adreno_is_a650()) {
+		put(&gpu, "cp_lpac_prog_fifo_size", CP_LPAC_PROG_FIFO_SIZE, 0x20);
+	}
 	put(&gpu, "cp_mem_pool_size", CP_MEM_POOL_SIZE, 128);
 	put(&gpu, "pc_dbg_eco_cntl", PC_DBG_ECO_CNTL, (gpu_profile ? gpu_profile->primitive_fifo : 0x00200000) | 0x200);
 	put(&gpu, "cp_ahb_cntl", CP_AHB_CNTL, 1);
 	/*
 	 * How textures in the GPU's own tiled and compressed layouts are laid out in memory (Linux's
-	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config for this GPU: highest bank bit 14, and the
-	 * rest as below); Mesa is told the same (hakios_gpu_parameter()).
+	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config): compute hbb_lo/hbb_hi from the board's
+	 * highest_bank_bit (14 on LPDDR4X -> hbb=1, 16 on SM8250 LPDDR5 -> hbb=3); Mesa is told the same.
 	 */
-	put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | 1u << 1);
-	put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 1u << 1);
-	put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | 1u << 1);
-	put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), 1u << 21);
-	put(&gpu, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), 1);
+	{
+		uint32_t hbb = (gpu_profile != NULL && gpu_profile->highest_bank_bit >= 13u) ?
+		    gpu_profile->highest_bank_bit - 13u : 1u;
+		uint32_t hbb_lo = hbb & 3u, hbb_hi = hbb >> 2;
+		put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | hbb_hi << 10 | 1u << 4 | hbb_lo << 1);
+		put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), hbb_hi << 4 | hbb_lo << 1);
+		put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), hbb_hi << 10 | 2u << 4 | hbb_lo << 1);
+		put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), hbb_lo << 21);
+		put(&gpu, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), 1);
+	}
 	put(&gpu, "rbbm_perfctr_cntl", RBBM_PERFCTR_CNTL, 1);
 	put(&gpu, "rbbm_interface_hang_int_cntl", RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | (gpu_profile ? gpu_profile->hang_cycles : 0x1fffff));
 	put(&gpu, "uche_client_pf", UCHE_CLIENT_PF, 1u << 7 | 1);
@@ -2773,8 +2821,10 @@ step_core_start(void)
 	if (gpu_profile != NULL && gpu_profile->uche_cmdq_config != 0) {
 		put(&gpu, "uche_cmdq_config", GPU_WORD(0x0e3c), gpu_profile->uche_cmdq_config);
 	}
-	put(&gpu, "cp_chicken_dbg", CP_CHICKEN_DBG, 1);
-	put(&gpu, "rbbm_gbif_client_qos_cntl", RBBM_GBIF_CLIENT_QOS_CNTL, 0);
+	if (!adreno_is_a650()) {
+		put(&gpu, "cp_chicken_dbg", CP_CHICKEN_DBG, 1);
+		put(&gpu, "rbbm_gbif_client_qos_cntl", RBBM_GBIF_CLIENT_QOS_CNTL, 0);
+	}
 	put(&gpu, "cp_apriv_cntl", CP_APRIV_CNTL, 1u << 6 | 1u << 5 | 1u << 3 | 1u << 2 | 1u << 1);
 	put(&gpu, "rb_dbg_eco_cntl", RB_DBG_ECO_CNTL, 0x04100000);     /* Mesa's value for this GPU */
 	/*
@@ -2842,11 +2892,25 @@ step_core_commands(void)
 	if (!cx_ready() || !core_runs) {
 		return false;
 	}
+	if (adreno_is_a650() && !zap_is_loaded) {
+		if (!step_zap_load_now()) {
+			return false;
+		}
+	}
+	printf("adreno: %u: before secure-mode: trust_cntl=%#x status=%#x status3=%#x sqe_stat=%#x\n", step,
+	    rd(gpu.base + GPU_WORD(0xf400)), rd(gpu.base + RBBM_STATUS), rd(gpu.base + GPU_WORD(0x0213)),
+	    rd(gpu.base + GPU_WORD(0x0807)));
 	announce("command the 3D core out of secure mode (it asks the zap shader), then to write a word into a page of ours");
-	ring_command(CP_SET_SECURE_MODE, 1);
-	ring(0);
-	if (!ring_run("leave secure mode")) {
-		return false;
+	if (!adreno_is_a650() || rd(gpu.base + GPU_WORD(0xf400)) != 0) {
+		ring_command(CP_SET_SECURE_MODE, 1);
+		ring(0);
+		if (!ring_run("leave secure mode")) {
+			printf("adreno: %u: after fail: trust_cntl=%#x status3=%#x sqe_stat=%#x\n", step,
+			    rd(gpu.base + GPU_WORD(0xf400)), rd(gpu.base + GPU_WORD(0x0213)), rd(gpu.base + GPU_WORD(0x0807)));
+			return false;
+		}
+	} else {
+		printf("adreno: %u: A650 trust_cntl is already 0, skipping CP_SET_SECURE_MODE\n", step);
 	}
 	ring_command(CP_MEM_WRITE, 3);
 	ring(CORE_SCRATCH_ADDRESS);
@@ -3013,6 +3077,9 @@ gpucc_running(uint32_t cbcr)
 static bool
 ahb_running(void)
 {
+	if (adreno_is_a650()) {
+		return gpucc_running(GPUCC_AHB_CBCR);
+	}
 	uint32_t hz = measure_quietly(GPUCC_DEBUG_AHB);
 
 	return hz != MEASURE_FAILED && hz >= 1000000;
@@ -3026,7 +3093,7 @@ stale_stop(void)
 	 * or failed in it, leaves CX on with them off -- and a register of a block whose clock is off hangs the bus. Then CX
 	 * alone is switched off: a GMU without its clock does not run anyway.)
 	 */
-	if (!gpucc_running(GPUCC_CX_GMU_CBCR) || !gpucc_running(GPUCC_HUB_AON_CBCR) || !ahb_running()) {
+	if (!gpucc_running(GPUCC_CX_GMU_CBCR) || (!adreno_is_a650() && !gpucc_running(GPUCC_HUB_AON_CBCR)) || (!adreno_is_a650() && !ahb_running())) {
 		printf("adreno: %u: the GMU's clocks are off: the GMU, the RSCC and the SMMU are not touched, CX alone switched off\n",
 		    step);
 		put(&gpucc, "cx_gdscr", GPUCC_CX_GDSCR, rd(gpucc.base + GPUCC_CX_GDSCR) | GDSC_SW_COLLAPSE);
@@ -4393,7 +4460,9 @@ hakios_display_scan(uint32_t *frame, uint32_t *line)
 static bool
 start_by_itself(void)
 {
-	static const char *const files[] = { "a660_gmu.bin", "a660_sqe.fw", "a660_zap.mdt", "a660_zap.b02" };
+	static const char *const files_a660[] = { "a660_gmu.bin", "a660_sqe.fw", "a660_zap.mdt", "a660_zap.b02" };
+	static const char *const files_a650[] = { "a650_gmu.bin", "a650_sqe.fw", "a650_zap.mdt", "a650_zap.b02" };
+	const char *const *files = adreno_is_a650() ? files_a650 : files_a660;
 	/* where the steps read it from: the profile's firmware directory (gpu { } firmware) */
 	const char *directory = gpu_profile ? gpu_profile->firmware_directory : "fw";
 	const char *missing = NULL;
@@ -4404,7 +4473,7 @@ start_by_itself(void)
 		return false;
 	}
 	image_asked_quietly = true;
-	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]) && missing == NULL; i++) {
+	for (unsigned i = 0; i < 4u && missing == NULL; i++) {
 		if (image_file(directory, files[i], &size) == NULL) {
 			missing = files[i];
 		}

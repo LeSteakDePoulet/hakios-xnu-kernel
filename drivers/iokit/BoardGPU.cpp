@@ -1787,7 +1787,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				b->seed = seed;
 				b->pushed = began;
 			}
-		} else if (b->client) {
+		} else if (b->client || (gGPUCached && b->seen && b->kernel == NULL)) {
 			/* the client's own pages are ordinary memory: out of the cache every time, by their physical addresses */
 			for (uint64_t offset = 0; offset < b->size;) {
 				IOByteCount length = 0;

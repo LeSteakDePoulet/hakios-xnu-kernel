@@ -25,7 +25,7 @@
 #include "bt_hci.h"
 #include "bt_qca.h"
 
-static vm_offset_t se, gcc, tlmm, wrapper, db, rsc_base, enable_read, enable_write;
+static vm_offset_t se, gcc, tlmm, wrapper, db, rsc_base, enable_read, enable_write, enable_tlmm;
 static bool returning, enable_changed, uart_changed, pins_changed, rcg_changed;
 static uint32_t added_votes, rail[8], rf_clock, saved_rcg[5], saved_pins[5];
 static unsigned rails_added;
@@ -109,6 +109,11 @@ resources(void)
 		uint32_t address = hakios_cmd_db_address(header, hakios_board()->rpmh.cmd_db_size, name);
 
 		hakios_say("bt-uart: resource %s at %#x\n", name, address);
+		if (i == W->supply_count && (!address || ((address >> 16) & 15) != 4)) {
+			hakios_say("bt-uart: RF clock %s not found in cmd-db; continuing without it\n", name);
+			rf_clock = 0;
+			continue;
+		}
 		if (!address || ((address >> 16) & 15) != 4) {
 			hakios_say("bt-uart: resource is not VRM; stopping\n");
 			return false;
@@ -177,6 +182,16 @@ inspect(void)
 	} else if (!engine_ready()) {
 		return false;
 	}
+	if (W->enable_ppid < 0x100) {
+		enable_tlmm = ml_io_map(hakios_board()->pins.tlmm - 0x400000, 0x100000);
+		if (!enable_tlmm) {
+			hakios_say("bt-uart: failed to map TLMM SOUTH tile for enable GPIO %u\n", W->enable_ppid);
+			return false;
+		}
+		hakios_say("bt-uart: enable TLMM GPIO %u (SOUTH tile) cfg %#x level %u\n", W->enable_ppid,
+		    rd(enable_tlmm + 0x1000UL * W->enable_ppid), rd(enable_tlmm + 0x1000UL * W->enable_ppid + 4) & 1);
+		return resources();
+	}
 	if (!mapped) {
 		hakios_say("bt-uart: unsupported SPMI arbiter version %#x; stopping\n", arb.version);
 		return false;
@@ -228,23 +243,33 @@ power_on(void)
 			return false;
 		}
 	}
-	uint32_t address = rf_clock + 4, value = 1;
-
-	rf_added = true;
-	hakios_say("bt-uart: RF clock %s on\n", W->rf_clock);
-	if (!rpmh_write(&address, &value, 1)) {
-		return false;
+	if (rf_clock != 0) {
+		uint32_t address = rf_clock + 4, value = 1;
+		rf_added = true;
+		hakios_say("bt-uart: RF clock %s on\n", W->rf_clock);
+		if (!rpmh_write(&address, &value, 1)) {
+			return false;
+		}
 	}
 	/* Controller power/reset timing from the vendor Bluetooth power sequence. */
 	sleep_ms(5);
 	enable_changed = true;
 	hakios_say("bt-uart: BT_EN low for 10 ms\n");
-	if (!pmic_write(0x44, 0) || !pmic_write(0x40, 1) || !pmic_write(0x46, 0x80)) {
-		return false;
-	}
-	sleep_ms(10);
-	if (!pmic_write(0x44, 0x80)) {
-		return false;
+	if (enable_tlmm != 0) {
+		vm_offset_t cfg = enable_tlmm + 0x1000UL * W->enable_ppid;
+		vm_offset_t io = cfg + 4;
+		wr(cfg, (1u << 9) | (0u << 6) | (0u << 2) | 0u);
+		wr(io, 0);
+		sleep_ms(10);
+		wr(io, 1u << 1);
+	} else {
+		if (!pmic_write(0x44, 0) || !pmic_write(0x40, 1) || !pmic_write(0x46, 0x80)) {
+			return false;
+		}
+		sleep_ms(10);
+		if (!pmic_write(0x44, 0x80)) {
+			return false;
+		}
 	}
 	hakios_say("bt-uart: BT_EN high\n");
 	pins_changed = true;
@@ -280,6 +305,7 @@ clocks_on(void)
 	added_votes = mask & ~rd(VOTE);
 	wr(VOTE, rd(VOTE) | mask);
 	for (unsigned i = 0; i < 3; i++) {
+		if ((rd(gcc + W->clocks[i]) & 2u) != 0) continue;
 		if (!wait_clear(gcc + W->clocks[i], 1u << 31, 1000)) {
 			hakios_say("bt-uart: GCC clock %u stays off\n", i);
 			return false;
@@ -722,7 +748,11 @@ static void
 bt_cleanup(void)
 {
 	if (enable_changed) {
-		(void)pmic_write(0x44, 0);
+		if (enable_tlmm != 0) {
+			wr(enable_tlmm + 0x1000UL * W->enable_ppid + 4, 0);
+		} else {
+			(void)pmic_write(0x44, 0);
+		}
 		enable_changed = false;
 		hakios_say("bt-uart: BT_EN low at quiesce\n");
 	}
