@@ -24,6 +24,7 @@ extern "C" {
 #include <IOKit/pwr_mgt/IOPMPrivate.h>
 
 #include "MiniDrivers.h"
+extern "C" void sweet_venus_publish(void);
 #include "build_date.h"
 
 extern "C" {
@@ -409,6 +410,7 @@ GenericARMPE::start(IOService * provider)
 	MiniFairPlayStart();
 	MiniIOHIDResourceStart();
 	MiniIOReportStart();
+	sweet_venus_publish();
 	registerWakeSettings();
 	return true;
 }

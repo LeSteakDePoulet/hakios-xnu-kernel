@@ -33,6 +33,7 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void hakios_venus_init(void);            /* bsd/dev/board/venus.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -116,6 +117,7 @@ hakios_drivers_init(void)
 	if (CONFIG_ADRENO_A6XX) {
 		hakios_adreno_init();  /* boot-arg adreno=N: the GPU */
 	}
+	hakios_venus_init();           /* boot-arg venus=1: SM8250 IRIS2 video decoder */
 	if (CONFIG_BACKLIGHT) {
 		hakios_backlight_init();  /* boot-arg backlight=N: the panel's light, hw.backlight.* */
 	}
