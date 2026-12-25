@@ -1407,7 +1407,8 @@ static int v_dec_start_hfi(const uint8_t *au, uint32_t len) {
 	v_on_pkt = v_dec_pkt;
 
 	uint32_t W = (uint32_t)vs.w, H = (uint32_t)vs.h;
-	uint32_t wmode = (W * H <= 1280u * 720u) ? 1u : 2u;
+	/* Always use WORK_MODE=1 (1-stage) so 1080p streams emit frame 0 immediately like 720p */
+	uint32_t wmode = 1u;
 	if (v_set_prop(HFI_P_FRAME_SIZE, HFI_B_INPUT, W, H, 3) != 0) VFAIL("prop_in_sz");
 	if (v_set_prop_ex(HFI_P_WORK_MODE, wmode, 0, 0, 1, true) != 0) VFAIL("prop_wmode");
 	if (v_set_prop_ex(HFI_P_WORK_ROUTE, 4u, 0, 0, 1, true) != 0) VFAIL("prop_wroute");

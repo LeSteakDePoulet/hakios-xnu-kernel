@@ -479,6 +479,18 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 #define MAX77705_REG_FULLCAP    0x10
 #define MAX77705_REG_CYCLES     0x17
 #define MAX77705_REG_CHG_INT_OK 0xB1
+#define MAX77705_REG_CHG_CNFG02 0xB9
+#define MAX77705_REG_CHG_CNFG06 0xBD
+#define MAX77705_REG_CHG_CNFG09 0xC0
+#define MAX77705_CHGIN_OK       0x40u   /* BIT(6): USB VBUS valid */
+#define MAX77705_AICL_OK        0x80u   /* BIT(7): 1 = input voltage OK, 0 = AICL drooping */
+
+static int battery_chg_ok_val = -1;
+static int battery_ilim_ma = 0;
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_chg_ok, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_chg_ok_val, 0, "MAX77705 CHG_INT_OK (0xB1) raw register value");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_ilim_ma, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_ilim_ma, 0, "MAX77705 CHGIN_ILIM target input current limit in mA");
 
 static bool
 max77705_read16(struct i2c_gpio *bus, uint8_t addr, uint8_t reg, uint16_t *out)
@@ -526,10 +538,25 @@ max77705_read8(struct i2c_gpio *bus, uint8_t addr, uint8_t reg, uint8_t *out)
 	return ok;
 }
 
+static bool
+max77705_write8(struct i2c_gpio *bus, uint8_t addr, uint8_t reg, uint8_t val)
+{
+	if (!i2c_gpio_take(bus)) return false;
+	i2c_gpio_start(bus);
+	bool ok = i2c_gpio_write(bus, (uint8_t)(addr << 1)) &&
+	          i2c_gpio_write(bus, reg) &&
+	          i2c_gpio_write(bus, val);
+	i2c_gpio_stop(bus);
+	i2c_gpio_give_back(bus);
+	return ok;
+}
+
 static void
 max77705_battery_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	struct i2c_gpio bus = { .sda = 28, .scl = 29 };
+	int target_ilim_ma = 1500;
+	int applied_ilim_ma = 0;
 
 	bat_tlmm = ml_io_map(hakios_board()->pins.tlmm, 0x100000);
 	if (bat_tlmm == 0) {
@@ -547,7 +574,8 @@ max77705_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			(void)max77705_read16(&bus, MAX77705_FG_ADDR, MAX77705_REG_FULLCAP, &full_raw);
 			(void)max77705_read16(&bus, MAX77705_FG_ADDR, MAX77705_REG_REPCAP, &rep_raw);
 			(void)max77705_read16(&bus, MAX77705_FG_ADDR, MAX77705_REG_CYCLES, &cyc_raw);
-			bool has_chg = max77705_read8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_INT_OK, &chg_ok);
+			bool has_chg = max77705_read8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_INT_OK, &chg_ok) && chg_ok != 0xffu;
+			battery_chg_ok_val = has_chg ? (int)chg_ok : -1;
 
 			int32_t pct100 = (int32_t)(((uint64_t)soc_raw * 10000ULL) >> 8) / 100;
 			if (pct100 < 0) pct100 = 0;
@@ -555,7 +583,33 @@ max77705_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			int32_t v_uv = (int32_t)(((uint64_t)vcell_raw * 78125ULL) / 1000ULL);
 			int32_t i_ua = (int32_t)((int64_t)(int16_t)curr_raw * 15625LL / 100LL);
 			int32_t t100 = (int32_t)((int64_t)(int16_t)temp_raw * 100LL / 256LL);
-			int32_t external = (i_ua > 20000) || (has_chg && (chg_ok & 0x60) != 0) ? 1 : 0;
+			/* Check CHGIN_OK (BIT 6 = 0x40) only; ignore WCIN_OK floating bit */
+			int32_t external = (has_chg && (chg_ok & MAX77705_CHGIN_OK) != 0) || (!has_chg && i_ua > 20000) ? 1 : 0;
+
+			/* Raise MAX77705 input current limit from 500 mA SDP default to 1500 mA with AICL backoff */
+			if (has_chg && external) {
+				if ((chg_ok & MAX77705_AICL_OK) == 0 && target_ilim_ma > 500) {
+					target_ilim_ma -= 100;
+				}
+				if (applied_ilim_ma != target_ilim_ma) {
+					uint8_t cnfg02 = 0;
+					(void)max77705_write8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_CNFG06, 0x0Cu);
+					if (max77705_read8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_CNFG02, &cnfg02)) {
+						(void)max77705_write8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_CNFG02,
+						    (uint8_t)((cnfg02 & 0xC0u) | (2000u / 50u)));
+					}
+					uint8_t ilim_reg = (uint8_t)(0x80u | ((uint32_t)target_ilim_ma / 25u));
+					if (max77705_write8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_CNFG09, ilim_reg)) {
+						applied_ilim_ma = target_ilim_ma;
+					}
+				}
+				battery_ilim_ma = applied_ilim_ma;
+			} else {
+				target_ilim_ma = 1500;
+				applied_ilim_ma = 0;
+				battery_ilim_ma = 0;
+			}
+
 			int32_t status = !external ? 2 : (pct100 >= 9950 && i_ua < 50000) ? 4 : 1;
 
 			struct hakios_battery_state st = {
