@@ -58,6 +58,15 @@ unsigned lx_os_radio_model(void);
 int	 lx_os_firmware(const char *name, const void **data, unsigned long *size);
 /* the processor that runs the radio's firmware: started, and up when this returns; 0 or an errno */
 int	 lx_os_rproc_boot(void);
+
+#define LX_BUS_AHB	0
+#define LX_BUS_PCI	1
+unsigned lx_os_bus(void);
+unsigned lx_os_pci_config_read(unsigned offset, unsigned width);
+void	 lx_os_pci_config_write(unsigned offset, unsigned value, unsigned width);
+int	 lx_os_pci_bar(unsigned bar, unsigned long long *physical, unsigned long *size);
+void	 lx_os_qrtr_input(const void *data, unsigned long length);
+void	 lx_os_qrtr_attach(int (*send)(const void *data, unsigned long length));
 /* the radio's own address (six bytes), if the machine has one for it: 1, or 0 and nothing written */
 int	 lx_os_radio_address(unsigned char *address);
 /*
@@ -68,7 +77,8 @@ int	 lx_os_network(unsigned char *name, unsigned *name_length, unsigned char *pa
 
 /* ---- frames: the radio as what carries the machine's network interface ---- */
 void	 lx_os_net_attach(const unsigned char *address);	/* there is a radio, and this is its address */
-void	 lx_os_net_link(int up);				/* frames can pass now (a network is joined) / no longer */
+void	 lx_os_net_link(int up);
+void	 lx_os_net_address(const unsigned char address[6]);				/* frames can pass now (a network is joined) / no longer */
 void	 lx_os_net_input(const unsigned char *frame, unsigned long length);	/* an Ethernet frame has arrived */
 
 /*
@@ -102,5 +112,7 @@ void	 lx_stop(void);
 int	 lx_transmit(const unsigned char *frame, unsigned long length);
 /* before lx_start(), if the kernel wants it early: take the memory the radio will be shown. 0, or an errno. */
 int	 lx_prepare(void);
+int	 lx_suspend(void);
+int	 lx_resume(void);
 
 #endif

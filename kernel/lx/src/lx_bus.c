@@ -1,6 +1,10 @@
 /*
- * The radio's bus, for as long as ath11k's own (ahb.c, pcic.c) is not built: what stands between
- * the driver's core and this phone's WCN6750. It does what ahb.c's probe does for this chip, in
+ * The driver's entries (lx_start() and the rest of hk_lx.h's), and the radio's bus where it is
+ * the WCN6750 inside redwood's SoC: ath11k's ahb.c is not built, and this stands between the
+ * driver's core and that radio. (On PCI -- the OnePlus 8's QCA6390 -- the driver's own pci.c and
+ * pcic.c are the bus, on lx_pci.c and lx_mhi.c; lx_start() below hands over to them.)
+ *
+ * The WCN6750's bus: It does what ahb.c's probe does for this chip, in
  * its order, with what the files built so far need of it -- the chip's registers through the
  * three fixed windows, and a thread that looks at the copy engines every millisecond where the
  * driver would have their interrupts -- and it is where the driver's calls into the parts not
@@ -22,7 +26,7 @@
  *
  * What the phone said, 13 October: all of that happens, 270 ms from the start of the bus to
  * "unified ready", with the copy engines looked at once a millisecond, and the scan hears the
- * networks around (drivers/wifi/hakios_wifi.c, step_driver(), has the account).
+ * networks around (bsd/dev/hk_wifi.c, step_driver(), has the account).
  */
 #define LX_QMI_AS_IT_IS				/* (this file is where the driver's requests go past) */
 #include <linux/kernel.h>
@@ -175,7 +179,7 @@ window(struct ath11k_base *ab, u32 offset)
 
 /*
  * The registers answer while the firmware is in mission mode and at no other time: an access
- * outside it ends the kernel (drivers/wifi/hakios_wifi.c, step 16). The driver asks for that mode
+ * outside it ends the kernel (bsd/dev/hk_wifi.c, step 16). The driver asks for that mode
  * before it first touches them; once it has stopped the bus, on its way to asking for the mode
  * "off", nothing is let through any more.
  */
@@ -295,47 +299,19 @@ bus_write32(struct ath11k_base *ab, u32 offset, u32 value)
  */
 #define DATA_BUDGET	64
 
-/*
- * What the data path threw away and why, where it has: frames the hardware would not pass (rxdma_error: by its
- * error code, HAL_REO_ENTR_RING_RXDMA_ECODE_ -- 3 deciphering failed, 4 Michael's check, 5 not enciphered) and frames
- * the reorder engine would not (reo_error: HAL_REO_DEST_RING_ERROR_CODE_ -- 12 a packet number out of order).
- */
-static void
-errors_say(struct ath11k_base *ab)
-{
-	const struct ath11k_soc_dp_stats *st = &ab->soc_stats;
-	char line[400];
-	int at = 0;
-
-	for (int i = 0; i < HAL_REO_ENTR_RING_RXDMA_ECODE_MAX; i++) {
-		if (st->rxdma_error[i] != 0 && at < (int)sizeof(line) - 40) {
-			at += snprintf(line + at, sizeof(line) - at, " rxdma %d: %u", i, st->rxdma_error[i]);
-		}
-	}
-	for (int i = 0; i < HAL_REO_DEST_RING_ERROR_CODE_MAX; i++) {
-		if (st->reo_error[i] != 0 && at < (int)sizeof(line) - 40) {
-			at += snprintf(line + at, sizeof(line) - at, " reo %d: %u", i, st->reo_error[i]);
-		}
-	}
-	lx_tell("lx: frames the data path threw away: %u through the error ring, %u with a wrong owner;%s\n", st->err_ring_pkts,
-	    st->invalid_rbm, at != 0 ? line : " none by the hardware or the reorder engine");
-}
-
 static void
 bus_looks(void *argument)
 {
 	struct ath11k_base *ab = argument;
-	unsigned long long said = lx_os_nanoseconds(), every = 120000000000ull;
+	unsigned long long said = lx_os_nanoseconds();
 
 	bus.looks = true;
 	while (bus.looking) {
 		bool more = false;
 
-		if (lx_os_nanoseconds() - said > every) {	/* after two minutes, then every five: how the station and memory stand */
+		if (lx_os_nanoseconds() - said > 300000000000ull) {	/* every five minutes: how the station and memory stand */
 			said = lx_os_nanoseconds();
-			every = 300000000000ull;
 			lx_station_say();
-			errors_say(ab);
 			lx_memory_say();
 			if (bus.irq) {
 				irq_say();
@@ -563,7 +539,7 @@ bus_start(struct ath11k_base *ab)
 		}
 	}
 	bus.looking = true;
-	if (lx_os_thread("wifi-rings", bus_looks, ab) != 0) {
+	if (lx_spawn("wifi-rings", bus_looks, ab) != 0) {
 		bus.looking = false;
 		return (-ENOMEM);
 	}
@@ -742,66 +718,131 @@ say_radio(struct ath11k_base *ab)
 /* ---- the entries ---------------------------------------------------------------------------------- */
 
 static struct ath11k_base *volatile driver;	/* the driver, while it is up: between lx_start() and lx_stop() */
+static unsigned radio_bus;			/* lx_os_bus() */
 
 /*
- * lx_start() runs on the steps' thread and lx_stop() on whoever ends the run (board/wifi.c), so a stop can come while a
- * start is on its way. Under lx_os_lock(): that a start is, and that a stop has come meanwhile. The start then goes no
- * further and takes down what it has brought up, and the stop waits for it to have done so. The frames lx_transmit()
- * has in the driver are counted, so that the driver is not taken down under one.
+ * The driver's start, past its probe: on the driver's own threads, until core.c has been through
+ * its start (it says so with ATH11K_FLAG_REGISTERED, whether that went well or not) or the
+ * exchange has failed. Then what the kernel's options ask: the station offered to the kernel, a
+ * network joined, a scan. 0, or an errno; with an errno the driver is down again.
  */
-static struct {
-	bool starting;
-	bool stop;
-	volatile int sending;
-} life;
-
-static void driver_down(void);
-
-/* The run ends, or a stop has come: the start goes no further. */
+/*
+ * After a crash of the firmware: what it left in the memory it was given that reads like its
+ * reason -- text with "error", "assert", "fatal", "exception" or a C file's name in it, as many
+ * as 24 pieces.
+ */
 static bool
-start_cut_short(void)
+has(const char *text, const char *mark)		/* (the kernel has no strstr()) */
 {
-	bool stop;
+	size_t n = strlen(mark);
 
-	lx_os_lock();
-	stop = life.stop;
-	lx_os_unlock();
-	return (stop || lx_os_option("wifi_ending"));
+	for (; *text != 0; text++) {
+		if (strncmp(text, mark, n) == 0) {
+			return (true);
+		}
+	}
+	return (false);
+}
+
+static void
+crash_words(struct ath11k_base *ab)
+{
+	static const char *const marks[] = { "rror", "ssert", "atal", "xcept", ".c" };
+	unsigned said = 0;
+
+	for (int i = 0; i < ab->qmi.mem_seg_count && said < 24; i++) {
+		const unsigned char *m = (const unsigned char *)ab->qmi.target_mem[i].vaddr;
+		size_t size = ab->qmi.target_mem[i].size, run = 0;
+
+		for (size_t at = 0; m != NULL && at <= size && said < 24; at++) {
+			if (at < size && m[at] >= 0x20 && m[at] < 0x7f) {
+				run++;
+				continue;
+			}
+			if (run >= 10) {
+				char text[121];
+				size_t n = run < 120 ? run : 120;
+
+				memcpy(text, m + at - run, n);
+				text[n] = 0;
+				for (unsigned k = 0; k < sizeof(marks) / sizeof(marks[0]); k++) {
+					if (has(text, marks[k])) {
+						lx_tell("lx: the firmware's memory %d at %#zx: \"%s\"\n", i, at - run, text);
+						said++;
+						break;
+					}
+				}
+			}
+			run = 0;
+		}
+	}
+	lx_tell("lx: %u piece(s) of text like a crash's reason in the firmware's memory\n", said);
 }
 
 static int
-bring_up(void)
+driver_up(struct ath11k_base *ab)
+{
+	unsigned long long began = lx_os_nanoseconds();
+	bool up;
+	int ret;
+
+	while (!test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) && !test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags) &&
+	    lx_os_nanoseconds() - began < 60000000000ull) {
+		lx_pause_ms(10);
+	}
+	/* it went well if the bus is still up (core.c stops it where it gives up) and the radio is there */
+	up = test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) && !test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags) &&
+	    (radio_bus == LX_BUS_PCI ? ab->pdevs[0].ar != NULL : bus.looks);
+	lx_tell("lx: %llu ms after its start the driver %s; its flags: %#lx\n", (lx_os_nanoseconds() - began) / 1000000ull,
+	    up ? "IS UP: the firmware has said \"unified ready\"" : test_bit(ATH11K_FLAG_REGISTERED,
+	    &ab->dev_flags) ? "HAS GIVEN UP on the way and wound itself down" : "HAS NOT GOT THROUGH its exchange with the firmware",
+	    ab->dev_flags);
+	if (!up) {
+		ret = test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) ? ETIMEDOUT : EIO;	/* (ab is gone after a removal) */
+		if (radio_bus == LX_BUS_PCI) {
+			crash_words(ab);
+			lx_pci_remove();
+		} else {
+			lx_pause_ms(600);	/* (for core.c to have wound down: the mode "off") */
+			ath11k_qmi_deinit_service(ab);
+		}
+		return (ret);
+	}
+	lx_pause_ms(1000);			/* (for what the firmware says unasked once it is ready) */
+	say_radio(ab);
+
+	driver = ab;
+	if (lx_os_option("wifi_station")) {
+		/* whoever wants a network asks the kernel, and the kernel asks the station: the driver stays up until lx_stop() */
+		if ((ret = lx_station_offer()) == 0) {
+			return (0);
+		}
+	} else if (lx_os_option("wifi_join")) {
+		if ((ret = lx_station_join()) == 0) {
+			if (lx_os_option("wifi_hold")) {	/* (seconds to stay before returning: to see frames pass) */
+				lx_pause_ms(1000 * lx_os_option("wifi_hold"));
+				lx_station_say();
+			}
+			return (0);			/* the network is joined, and the driver stays up until lx_stop() */
+		}
+	} else {
+		ret = lx_os_option("wifi_scan") ? lx_station_scan() : 0;
+	}
+	lx_stop();
+	return (ret);
+}
+
+/* ahb.c: ath11k_ahb_probe(), for the WCN6750 */
+static int
+ahb_start(void)
 {
 	static struct device device;
 	static struct device_node node;
 	struct ath11k_base *ab;
-	unsigned long long began;
-	bool up;
 	int ret;
 
-	bus.how = lx_os_option("wifi_lx");
-	bus.closed = false;     /* (a start opens what an earlier stop -- of a driver that was never up, say -- closed) */
-	if (lx_prepare() != 0) {
-		lx_tell("lx: no thread, or no memory the radio can be given\n");
-		return (ENOMEM);
-	}
-	/* what the driver has to say while it is being looked into; not in a session that just uses the radio */
-	if (lx_os_option("wifi_quiet")) {
-		ath11k_debug_mask = 0;
-		bus.said = SAID_FIRST;
-	} else {
-		ath11k_debug_mask = ATH11K_DBG_QMI | ATH11K_DBG_BOOT | ATH11K_DBG_AHB | ATH11K_DBG_WMI | ATH11K_DBG_REG | ATH11K_DBG_MAC;
-	}
-	/*
-	 * The driver's parameter "frame_mode": Ethernet. The firmware then puts frames into 802.11
-	 * and takes them out of it, and ciphers them: what passes between the driver and the layer
-	 * above is what goes over a cable.
-	 */
-	ath11k_frame_mode = ATH11K_HW_TXRX_ETHERNET;
 	device.of_node = &node;
 	device.kobj.name = "wifi";
-
-	/* ahb.c: ath11k_ahb_probe(), for this chip */
 	ab = ath11k_core_alloc(&device, 0, ATH11K_BUS_AHB);
 	if (ab == NULL) {
 		return (ENOMEM);
@@ -843,97 +884,54 @@ bring_up(void)
 		lx_tell("lx: the driver's start fails: %d\n", ret);
 		return (-ret);
 	}
+	return (driver_up(ab));
+}
 
-	/*
-	 * The rest happens on the driver's own threads, until core.c has been through its start (it
-	 * says so with the flag below, whether that went well or not) or the exchange has failed.
-	 * It went well if the bus is still up: core.c stops it where it gives up. A run that ends
-	 * meanwhile ("wifi_ending", board/wifi.c), or an lx_stop() that comes, does not wait for it:
-	 * what was started is wound down below, before the DSP under it is shut down.
-	 */
-	began = lx_os_nanoseconds();
-	while (!test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) && !test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags) &&
-	    lx_os_nanoseconds() - began < 60000000000ull && !start_cut_short()) {
-		lx_pause_ms(10);
-	}
-	up = test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) && bus.looks;
-	lx_tell("lx: %llu ms after its start the driver %s; its flags: %#lx\n", (lx_os_nanoseconds() - began) / 1000000ull,
-	    up ? "IS UP as far as it is built: the firmware has said \"unified ready\"" : test_bit(ATH11K_FLAG_REGISTERED,
-	    &ab->dev_flags) ? "HAS GIVEN UP on the way and wound itself down" : "HAS NOT GOT THROUGH its exchange with the firmware",
-	    ab->dev_flags);
-	if (!up) {
-		lx_pause_ms(600);		/* (for core.c to have wound down: the mode "off") */
-		/*
-		 * (core.c may have started the bus -- mission mode asked for -- and left the rings' thread at the copy engines: it
-		 * is stopped, and the registers closed, before the DSP is shut down under them: a register of a radio without its
-		 * DSP does not answer, and the phone resets without a word)
-		 */
-		bus_quiet();
-		bus.closed = true;
-		ath11k_qmi_deinit_service(ab);
-		return (test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) ? ETIMEDOUT : EIO);
-	}
-	lx_pause_ms(1000);			/* (for what the firmware says unasked once it is ready) */
-	say_radio(ab);
+/*
+ * pci.c's own probe, on the device behind the kernel's host bridge (lx_pci.c): it claims the
+ * device, sets up its MSI vectors, the MHI controller, the rings and the interrupts, starts its
+ * QMI client and powers the device up -- its firmware loaded through MHI (lx_mhi.c) -- and the
+ * rest follows as with the WCN6750.
+ */
+static int
+pci_start(void)
+{
+	struct ath11k_base *ab;
+	int ret;
 
-	if (start_cut_short()) {
-		/* (the run has ended meanwhile: the driver is not taken up but goes down again at once, before its DSP does) */
-		ath11k_core_deinit(ab);
-		lx_tell("lx: the run ends: the driver is down again\n");
-		return (EIO);
+	if ((ret = lx_pci_probe()) != 0) {
+		return (ret);
 	}
-	lx_os_lock();
-	driver = ab;
-	lx_os_unlock();
-	if (lx_os_option("wifi_station")) {
-		/* whoever wants a network asks the kernel, and the kernel asks the station: the driver stays up until lx_stop() */
-		if ((ret = lx_station_offer()) == 0) {
-			return (0);
-		}
-	} else if (lx_os_option("wifi_join")) {
-		if ((ret = lx_station_join()) == 0) {
-			if (lx_os_option("wifi_hold")) {	/* (seconds to stay before returning: to see frames pass) */
-				lx_pause_ms(1000 * lx_os_option("wifi_hold"));
-				lx_station_say();
-			}
-			return (0);			/* the network is joined, and the driver stays up until lx_stop() */
-		}
-	} else {
-		ret = lx_os_option("wifi_scan") ? lx_station_scan() : 0;
+	if ((ab = lx_pci_driver()) == NULL) {
+		return (ENXIO);
 	}
-	driver_down();
-	return (ret);
+	return (driver_up(ab));
 }
 
 int
 lx_start(void)
 {
-	bool stop;
-	int ret;
-
-	lx_os_lock();
-	if (life.starting || driver != NULL) {
-		lx_os_unlock();
-		lx_tell("lx: the driver is up already, or on its way: not started again\n");
-		return (EBUSY);
+	bus.how = lx_os_option("wifi_lx");
+	radio_bus = lx_os_bus();
+	if (lx_prepare() != 0) {
+		lx_tell("lx: no thread, or no memory the radio can be given\n");
+		return (ENOMEM);
 	}
-	life.starting = true;
-	life.stop = false;
-	lx_os_unlock();
-	ret = bring_up();
-	/* (a stop that came while the start was on its way: what the start left up goes down before the stop is let go on) */
-	lx_os_lock();
-	stop = life.stop;
-	lx_os_unlock();
-	if (stop) {
-		driver_down();
-		ret = ret == 0 ? EIO : ret;
+	/* what the driver has to say while it is being looked into; not in a session that just uses the radio */
+	if (lx_os_option("wifi_quiet")) {
+		ath11k_debug_mask = 0;
+		bus.said = SAID_FIRST;
+	} else {
+		ath11k_debug_mask = ATH11K_DBG_QMI | ATH11K_DBG_BOOT | ATH11K_DBG_AHB | ATH11K_DBG_PCI | ATH11K_DBG_WMI |
+		    ATH11K_DBG_REG | ATH11K_DBG_MAC;
 	}
-	lx_os_lock();
-	life.starting = false;
-	lx_os_wakeup(&life);
-	lx_os_unlock();
-	return (ret);
+	/*
+	 * The driver's parameter "frame_mode": Ethernet. The firmware then puts frames into 802.11
+	 * and takes them out of it, and ciphers them: what passes between the driver and the layer
+	 * above is what goes over a cable.
+	 */
+	ath11k_frame_mode = ATH11K_HW_TXRX_ETHERNET;
+	return (radio_bus == LX_BUS_PCI ? pci_start() : ahb_start());
 }
 
 /* The thread that counts the ticks, and the memory the radio is shown: once. 0, or an errno. */
@@ -943,78 +941,80 @@ lx_prepare(void)
 	return (lx_base_init() != 0 || lx_pool_init() != 0 ? ENOMEM : 0);
 }
 
-/*
- * The network left, and the driver down as its own removal does it (the copy engines are let go of on the way: bus_quiet()).
- * The driver is taken from where the others find it under the lock: of two callers, one takes it down.
- */
-static void
-driver_down(void)
-{
-	struct ath11k_base *ab;
-
-	lx_os_lock();
-	ab = driver;
-	driver = NULL;
-	lx_os_unlock();
-	if (ab == NULL) {
-		/* (a start that gave up, or one cut short: whatever of the bus it started is stopped, and the registers closed,
-		 * before the DSP is shut down) */
-		bus_quiet();
-		bus.closed = true;
-		return;
-	}
-	/*
-	 * (a frame that found the driver up is in it until lx_transmit() counts it out: the driver is not freed under it. Read
-	 * with an atomic add: a frame counted in after it either is seen here or finds the driver gone)
-	 */
-	for (unsigned ms = 0; __sync_fetch_and_add(&life.sending, 0) != 0 && ms < 1000; ms++) {
-		lx_pause_ms(1);
-	}
-	lx_station_withdraw();
-	lx_station_leave();
-	ath11k_core_deinit(ab);
-	lx_tell("lx: the driver is down again\n");
-}
-
-/*
- * A stop while a start is on its way has the start go no further, and waits for it to have taken down what it brought
- * up: the driver is then neither freed under a scan or a join of the start's nor left up on a radio whose DSP is about to
- * go. Ten seconds at the most: a start still on its way after that has the bus stopped and the registers closed under
- * it, as before, and takes the driver down itself when it gets back.
- */
+/* The network left, and the driver down as its own removal does it (the copy engines are let go of on the way: bus_quiet()). */
 void
 lx_stop(void)
 {
-	bool starting;
+	struct ath11k_base *ab = driver;
 
-	lx_os_lock();
-	if (life.starting) {
-		life.stop = true;
-		for (unsigned slices = 0; life.starting && slices < 2000; slices++) {
-			lx_os_sleep(&life, 5 * 1000000ull);
-		}
-	}
-	starting = life.starting;
-	lx_os_unlock();
-	if (starting) {
-		lx_tell("lx: the driver's start goes on past the wait for it: the bus is stopped under it\n");
-		bus_quiet();
-		bus.closed = true;
+	if (ab == NULL) {
 		return;
 	}
-	driver_down();
+	driver = NULL;
+	lx_station_withdraw();
+	lx_station_leave();
+	if (radio_bus == LX_BUS_PCI) {
+		lx_pci_remove();		/* (ath11k_pci_remove(): the core down, the firmware off, MHI and the interrupts let go of) */
+	} else {
+		ath11k_core_deinit(ab);
+	}
+	lx_tell("lx: the driver is down again\n");
 }
 
-/* (counted while it is in the driver: driver_down() waits for that) */
 int
 lx_transmit(const unsigned char *frame, unsigned long length)
 {
-	int ret = ENETDOWN;
+	return (driver != NULL ? lx_station_send(frame, length) : ENETDOWN);
+}
 
-	__sync_fetch_and_add(&life.sending, 1);
-	if (driver != NULL) {
-		ret = lx_station_send(frame, length);
+/*
+ * The system's sleep (PCI): core.c's own suspend without WoW -- the firmware stopped and the
+ * device reset (ath11k_core_suspend_late(): hif power down) -- once the kernel has had the
+ * station stop the radio (the driver suspends only a radio that is off). Its resume powers the
+ * device up again, the firmware is loaded anew, and core.c's restart work sets the driver up on
+ * it again (ath11k_core_resume() waits for that).
+ */
+int
+lx_suspend(void)
+{
+	struct ath11k_base *ab = driver;
+	int ret;
+
+	if (ab == NULL) {
+		return (0);
 	}
-	__sync_fetch_and_sub(&life.sending, 1);
-	return (ret);
+	if (radio_bus != LX_BUS_PCI) {
+		return (EOPNOTSUPP);
+	}
+	if (ab->pdevs[0].ar != NULL && ab->pdevs[0].ar->state != ATH11K_STATE_OFF) {
+		lx_tell("lx: suspend: the radio is not off: the firmware is left running\n");
+		return (EBUSY);
+	}
+	if ((ret = ath11k_core_suspend(ab)) < 0 || (ret = ath11k_core_suspend_late(ab)) < 0) {
+		lx_tell("lx: suspend: the driver does not suspend: %d\n", ret);
+		return (-ret);
+	}
+	lx_tell("lx: suspend: the firmware is stopped and the device reset\n");
+	return (0);
+}
+
+int
+lx_resume(void)
+{
+	struct ath11k_base *ab = driver;
+	unsigned long long began = lx_os_nanoseconds();
+	int ret;
+
+	if (ab == NULL || radio_bus != LX_BUS_PCI) {
+		return (0);
+	}
+	lx_pci_resumed();
+	if ((ret = ath11k_core_resume_early(ab)) < 0 || (ret = ath11k_core_resume(ab)) < 0) {
+		lx_tell("lx: resume: the driver does not come back (%d): it is taken down\n", ret);
+		lx_stop();
+		return (-ret);
+	}
+	lx_tell("lx: resume: the firmware runs again, the driver is set up on it: %llu ms\n", (lx_os_nanoseconds() - began) /
+	    1000000ull);
+	return (0);
 }

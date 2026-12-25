@@ -732,9 +732,11 @@ ufs_write_restore(void)
 	lck_mtx_unlock(&ufs_write_mtx);
 }
 
-/* ---- the data volume: darwin from UFS_VAR_FIRST on ---- */
+/* ---- the data volume: darwin from UFS_VAR_FIRST on, or userdata from block 0 ---- */
 
-static uint32_t ufs_var_bsize = 4096;            /* what the device is counted in (spec_open sets 512, then back) */
+static int ufs_var_part = -1;                   /* partition backing /dev/ufs_darwin_var */
+static uint64_t ufs_var_first;                  /* starting 4K block inside ufs_var_part */
+static uint32_t ufs_var_bsize = 4096;           /* what the device is counted in (spec_open sets 512, then back) */
 static bool ufs_var_native;                     /* this kernel's own driver writes the window */
 static uint8_t ufs_var_lun;
 static uint64_t ufs_var_lba;                    /* the window's first block on its unit */
@@ -758,13 +760,13 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_var_loader_writes, CTLFLAG_RD | CTLFLAG_
 static bool
 ufs_is_var(dev_t dev)
 {
-	return ufs_ready && ufs_write_part >= 0 && (uint32_t)minor(dev) == UFS_VAR_MINOR;
+	return ufs_ready && ufs_var_part >= 0 && (uint32_t)minor(dev) == UFS_VAR_MINOR;
 }
 
 static uint64_t
 ufs_var_bytes(void)
 {
-	return ufs_part_bytes((uint32_t)ufs_write_part) - UFS_VAR_FIRST * 4096;
+	return ufs_part_bytes((uint32_t)ufs_var_part) - ufs_var_first * 4096;
 }
 
 /* Whole blocks: through this kernel's own driver when it is in, else through the loader (flushed, read back) */
@@ -776,8 +778,8 @@ ufs_var_write_blocks(uint64_t offset, const uint8_t *p, uint64_t len)
 	if (ufs_var_native && ufs_native_on && ufshc_can_write()) {
 		error = ufshc_write(ufs_var_lun, ufs_var_lba * 4096 + offset, p, len);
 	}
-	if (error == ENXIO) {
-		error = ufs_write((uint32_t)ufs_write_part, UFS_VAR_FIRST * 4096 + offset, p, len);
+	if (error == ENXIO && ufs_write_part >= 0 && ufs_var_part == ufs_write_part) {
+		error = ufs_write((uint32_t)ufs_write_part, ufs_var_first * 4096 + offset, p, len);
 		ufs_write_restore();
 		ufs_var_loader_writes++;
 	}
@@ -825,7 +827,7 @@ ufs_var_io(bool write, uint64_t offset, uint8_t *p, uint64_t len)
 			error = ufshc_read_spin(ufs_var_lun, ufs_var_lba * 4096 + offset, p, len, 2000);
 		}
 		if (error == ENXIO) {
-			error = ufs_read((uint32_t)ufs_write_part, UFS_VAR_FIRST * 4096 + offset, p, len);
+			error = ufs_read((uint32_t)ufs_var_part, ufs_var_first * 4096 + offset, p, len);
 		}
 		if (error == 0) {
 			os_atomic_inc(&ufs_var_reads, relaxed);
@@ -849,7 +851,7 @@ ufs_var_io(bool write, uint64_t offset, uint8_t *p, uint64_t len)
 			span = ufs_buffer_size;
 		}
 		take = MIN(span - skip, len);
-		error = ufs_read((uint32_t)ufs_write_part, UFS_VAR_FIRST * 4096 + first, bounce, span);
+		error = ufs_read((uint32_t)ufs_var_part, ufs_var_first * 4096 + first, bounce, span);
 		if (error == 0) {
 			memcpy(bounce + skip, p, (size_t)take);
 			error = ufs_var_write_blocks(first, bounce, span);
@@ -877,10 +879,21 @@ ufs_var_strategy(buf_t bp)
 		return;
 	}
 	len = MIN(len, size - offset);
-	/* cluster I/O hands over pages with no kernel address yet: buf_map() gives them one */
-	if ((error = buf_map(bp, &mapped)) == 0) {
-		error = ufs_var_io(!(buf_flags(bp) & B_READ), offset, (uint8_t *)mapped, len);
-		buf_unmap(bp);
+	/*
+	 * FS-03 + DSP-05 (ios27-redfin): use buf_map_range_with_prot() + buf_unmap_range()
+	 * for BOTH reads and writes:
+	 *  - Non-legacy range mapping acquires upl_set_map_exclusive() so concurrent
+	 *    ufs_worker threads on the same UPL serialize instead of failing legacy
+	 *    buf_map() and triggering pmap_assert_free panics.
+	 *  - Mapping WRITE UPLs VM_PROT_READ prevents ARM64 kernel_pmap from re-setting
+	 *    PP_ATTR_MODIFIED and causing APFS rw_committer write storms.
+	 */
+	bool is_write = !(buf_flags(bp) & B_READ);
+	extern errno_t buf_map_range_with_prot(buf_t, caddr_t *, vm_prot_t);
+	extern errno_t buf_unmap_range(buf_t);
+	if ((error = buf_map_range_with_prot(bp, &mapped, is_write ? VM_PROT_READ : VM_PROT_DEFAULT)) == 0) {
+		error = ufs_var_io(is_write, offset, (uint8_t *)mapped, len);
+		buf_unmap_range(bp);
 	}
 	buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));
 	if (error) {
@@ -928,7 +941,7 @@ ufs_var_ioctl(u_long cmd, caddr_t data)
 int
 hakios_ufs_var_flush(void)
 {
-	return ufs_ready && ufs_write_part >= 0 ? ufs_var_flush() : ENXIO;
+	return ufs_ready && ufs_var_part >= 0 ? ufs_var_flush() : ENXIO;
 }
 
 /* ---- the devices ---- */
@@ -1169,8 +1182,8 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 	bool var = ufs_is_var(dev);
 
 	if (var) {
-		part = (uint32_t)ufs_write_part;
-		base = UFS_VAR_FIRST * 4096;
+		part = (uint32_t)ufs_var_part;
+		base = ufs_var_first * 4096;
 	} else if (!ufs_ready || part >= ufs_parts) {
 		return ENXIO;
 	}
@@ -2070,26 +2083,54 @@ hakios_ufs_init(void)
 	}
 
 	/*
-	 * The data volume, with ufs_write=1: /dev/ufs_darwin_var and /dev/rufs_darwin_var, darwin from UFS_VAR_FIRST
-	 * on. Its writes through this kernel's own driver into that window alone (ufs_var_native=0: through the
-	 * loader), when the driver is in and knows darwin's unit.
+	 * The data volume, with ufs_write=1: /dev/ufs_darwin_var and /dev/rufs_darwin_var.
+	 * On boards with a board-declared 20 GiB darwin partition (ufs_write_part >= 0), use darwin from
+	 * UFS_VAR_FIRST on. On boards without storage { } (e.g. r8q with a 13 GiB darwin system partition
+	 * and a dedicated Android userdata partition), bind userdata from block 0 via this kernel's own
+	 * native UFS driver write window (ufshc_set_write_window).
 	 */
 	if (ufs_write_part >= 0) {
+		ufs_var_part = ufs_write_part;
+		ufs_var_first = UFS_VAR_FIRST;
+	} else {
+		uint32_t want_write = 0;
+
+		if (PE_parse_boot_argn("ufs_write", &want_write, sizeof(want_write)) && want_write == 1 && ufs_native_on) {
+			for (uint32_t i = 0; i < ufs_parts; i++) {
+				volatile struct loader_block_part *e = &ufs_page->part[i];
+
+				if ((e->flags & BLOCK_PART_UNIT) || strncmp((const char *)e->name, "userdata", 9) != 0) {
+					continue;
+				}
+				if (e->block_size != 4096 || ufs_lun[i] == 0xff || ufs_lun_offset[i] % 4096 != 0) {
+					continue;
+				}
+				if (e->blocks < 2097147ULL) {
+					continue;
+				}
+				ufs_var_part = (int)i;
+				ufs_var_first = 0;
+				break;
+			}
+		}
+	}
+	if (ufs_var_part >= 0) {
 		uint32_t native = 1;
 
 		(void)devfs_make_node(makedev(ufs_bmajor, UFS_VAR_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufs_darwin_var");
 		(void)devfs_make_node(makedev(ufs_cmajor, UFS_VAR_MINOR), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufs_darwin_var");
 		PE_parse_boot_argn("ufs_var_native", &native, sizeof(native));
-		if (native != 0 && ufs_native_on && ufs_lun[ufs_write_part] != 0xff && ufs_lun_offset[ufs_write_part] % 4096 == 0) {
-			uint64_t first = ufs_lun_offset[ufs_write_part] / 4096;
+		if (native != 0 && ufs_native_on && ufs_lun[ufs_var_part] != 0xff && ufs_lun_offset[ufs_var_part] % 4096 == 0) {
+			uint64_t first = ufs_lun_offset[ufs_var_part] / 4096;
 
-			ufs_var_lun = ufs_lun[ufs_write_part];
-			ufs_var_lba = first + UFS_VAR_FIRST;
+			ufs_var_lun = ufs_lun[ufs_var_part];
+			ufs_var_lba = first + ufs_var_first;
 			ufs_var_native = ufshc_set_write_window(ufs_var_lun, ufs_var_lba,
-			    first + ufs_page->part[ufs_write_part].blocks) == 0;
+			    first + ufs_page->part[ufs_var_part].blocks) == 0;
 		}
-		printf("ufs: /dev/ufs_darwin_var: the data volume, darwin's blocks %llu..%llu (%llu MB), written %s\n",
-		    UFS_VAR_FIRST, (uint64_t)ufs_page->part[ufs_write_part].blocks - 1, ufs_var_bytes() >> 20,
+		printf("ufs: /dev/ufs_darwin_var: the data volume, %s's blocks %llu..%llu (%llu MB), written %s\n",
+		    ufs_page->part[ufs_var_part].name, ufs_var_first,
+		    (uint64_t)ufs_page->part[ufs_var_part].blocks - 1, ufs_var_bytes() >> 20,
 		    ufs_var_native ? "by this kernel's own driver, into that window only" : "through the loader");
 	}
 

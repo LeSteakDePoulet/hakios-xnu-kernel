@@ -1471,6 +1471,36 @@ diff --git a/bsd/kern/kern_priv.c b/bsd/kern/kern_priv.c
  	/*
  	 * We first evaluate policies that may deny the granting of
  	 * privilege unilaterally.
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -298,7 +298,7 @@ reboot_kernel(int howto, char *message)
+ #endif /* DEVELOPMENT || DEBUG */
+ 		{
+ 			startTime = mach_absolute_time();
+-			vfs_unmountall(FALSE);
++			/* r8q: avoid hanging unmount on poweroff */
+ 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
+ 		}
+ 
+@@ -328,7 +328,7 @@ reboot_kernel(int howto, char *message)
+ 	 * drivers depend on to finish DMAs.
+ 	 */
+ 	startTime = mach_absolute_time();
+-	if_down_all();
++	/* r8q: avoid hanging if_down_all() on poweroff */
+ 	halt_log_enter("if_down_all", 0, mach_absolute_time() - startTime);
+ #endif /* NETWORKING */
+ 
+@@ -345,6 +345,8 @@ force_reboot:
+ 	}
+ 
+ 	if (howto & RB_HALT) {
++		extern void psci_system_off(void);
++		psci_system_off();
+ 		hostboot_option = HOST_REBOOT_HALT;
+ 	}
+ 
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 --- a/bsd/kern/kern_sig.c
 +++ b/bsd/kern/kern_sig.c

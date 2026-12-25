@@ -48,6 +48,8 @@ struct hakios_sta_join {
 	uint8_t ssid[32], ssid_length;
 	uint8_t bssid[6];                       /* all zero: the access point of that name heard best */
 	int security;
+	int akm;
+	uint8_t address[6];
 	uint8_t pmk[32];                        /* WPA2 with a passphrase: the key made of the passphrase and the name ... */
 	uint8_t passphrase[64], passphrase_length;      /* ... or, if this is not empty, the passphrase itself */
 };

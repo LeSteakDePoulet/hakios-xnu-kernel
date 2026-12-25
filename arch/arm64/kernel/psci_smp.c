@@ -139,6 +139,15 @@ psci_system_reset(void)
 	printf("psci: SYSTEM_RESET was refused: %s\n", psci_error(status));
 }
 
+void psci_system_off(void);
+void
+psci_system_off(void)
+{
+	int64_t status = psci_call(0x84000008ULL, 0, 0, 0);
+
+	printf("psci: SYSTEM_OFF was refused: %s\n", psci_error(status));
+}
+
 static const char *
 psci_error(int64_t status)
 {

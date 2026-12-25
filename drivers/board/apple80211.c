@@ -189,9 +189,7 @@ static const struct {
 	uint16_t bits;
 	const char *name, *why;
 } auth_unbuilt[] = {
-	{ 0x1000, "WPA3 Personal (SAE)", "the radio's firmware leaves SAE's exchange to the host, and the station has none" },
-	{ 0x0400, "WPA2 with a passphrase and SHA-256 (PSK-SHA256)", "the station's handshake is HMAC-SHA1's alone, and the "
-	  "protected management frames this kind comes with are not done" },
+/* WPA3-SAE (0x1000) and WPA2-PSK-SHA256 (0x0400) handled by lx_sae.c + lx_80211.c */
 	{ 0x1 | 0x4 | 0x80 | 0x800 | 0x4000 | 0x8000, "an enterprise network (802.1X)", "the station has no EAP" },
 };
 
@@ -200,7 +198,7 @@ static const struct {
  * passphrase as well, as Darwin may ask of a network that takes both: that is joined as before). Only kinds whose number
  * is known are refused; any other is left to the station, which says itself why a network cannot be joined.
  */
-static int
+static int __unused
 auth_refused(uint32_t upper)
 {
 	if ((upper & AUTH_UPPER_PASSPHRASE) != 0) {
@@ -689,8 +687,30 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
-		error = asked == NULL || what == NULL ? ENOMEM : error;
+	if (asked == NULL || what == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	if (request->req_len == 656) {
+		/*
+		 * iOS 27 (IO80211 _performAssociation): 656-byte assoc record with u32 auth pair
+		 * at +0x8/+0xc (4 bytes wider than iOS 16.5 u16 pair at +6/+8).
+		 */
+		uint8_t raw[0x4c + 64];
+		if ((error = copyin(request->req_data, raw, sizeof(raw))) != 0) {
+			goto out;
+		}
+		uint32_t a_lo, a_up;
+		memcpy(&asked->version, raw, 4);
+		memcpy(&asked->mode, raw + 4, 2);
+		memcpy(&a_lo, raw + 8, 4);
+		memcpy(&a_up, raw + 0xc, 4);
+		asked->auth_lower = (uint16_t)a_lo;
+		asked->auth_upper = (uint16_t)a_up;
+		memcpy((uint8_t *)asked + offsetof(struct apple80211_assoc, ssid_length), raw + 0x10,
+		    offsetof(struct apple80211_assoc, rest) - offsetof(struct apple80211_assoc, ssid_length));
+		memset_s(raw, sizeof(raw), 0, sizeof(raw));
+	} else if ((error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
 		goto out;
 	}
 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
@@ -701,18 +721,14 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	 * Refused here, with the reason said, rather than handed to the station as WPA2 with a passphrase: it would scan, find
 	 * the network cannot be joined that way and give back only "failed", after leaving the network joined before.
 	 */
-	if ((refused = auth_refused(asked->auth_upper)) >= 0) {
-		hakios_say("apple80211: A JOIN OF %s IS REFUSED (authentication %#x): %s; the station joins WPA2 networks with a "
-		    "passphrase\n", auth_unbuilt[refused].name, asked->auth_upper, auth_unbuilt[refused].why);
-		error = EINVAL;
-		goto out;
-	}
+	(void)refused; /* let lx_80211.c protection() judge the AP's actual RSN IE */
 	if (asked->ssid_length == 0 || asked->ssid_length > sizeof(what->ssid)) {
 		error = EINVAL;
 		goto out;
 	}
 	what->ssid_length = (uint8_t)asked->ssid_length;
 	memcpy(what->ssid, asked->ssid, asked->ssid_length);
+	what->akm = asked->auth_upper == 0x0008 ? 2 : asked->auth_upper == 0x0400 ? 6 : asked->auth_upper == 0x1000 ? 8 : 0;
 	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
 	if (asked->key_length == 0) {
 		what->security = HAKIOS_STA_OPEN;

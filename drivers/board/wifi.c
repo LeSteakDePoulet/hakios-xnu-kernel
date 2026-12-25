@@ -178,6 +178,7 @@
 #include "smmu.h"
 #include "cache.h"
 #include "board.h"
+#include "qca6390_pcie.h"
 #include "time.h"
 
 static LCK_GRP_DECLARE(wifi_lock_group, "hakios-wifi");
@@ -2499,6 +2500,9 @@ static uint32_t qrtr_next_port = QRTR_FIRST_PORT, qrtr_in, qrtr_out, qrtr_hellos
 static thread_t link_thread_is;
 
 /* One datagram out, of any type. */
+static bool over_pci;
+static int (*volatile qrtr_carrier)(const void *data, unsigned long length);
+
 static int
 qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
 {
@@ -2521,7 +2525,12 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	packet->to_node = to_node;
 	packet->to_port = to_port;
 	memcpy(packet + 1, data, length);
-	error = glink_send(packet, (uint32_t)sizeof(*packet) + padded);
+	if (over_pci) {
+		int (*send)(const void *, unsigned long) = qrtr_carrier;
+		error = send != NULL ? send(packet, sizeof(*packet) + padded) : ENOTCONN;
+	} else {
+		error = glink_send(packet, (uint32_t)sizeof(*packet) + padded);
+	}
 	kfree_data(packet, sizeof(*packet) + padded);
 	qrtr_out += error == 0;
 	return error;
@@ -2800,8 +2809,9 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	dsp_words(&last);
 	while (link_wanted) {
 		link_wait();
-		doorbells();
-		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+		if (over_pci) {
+			;
+		} else if (doorbells(), dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
 			last = words;
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
@@ -2815,7 +2825,9 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		for (;;) {
 			lck_mtx_lock(&glink_lock);
-			glink_pump();
+			if (!over_pci) {
+				glink_pump();
+			}
 			packet = glink.first;
 			if (packet != NULL) {
 				glink.first = packet->next;
@@ -2841,6 +2853,45 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 }
 
 /* The link given up, before the DSP is stopped: Linux too takes GLINK down first and tells the DSP nothing of it. */
+void
+hakios_wifi_qrtr_input(const void *data, unsigned long length)
+{
+	struct glink_packet *packet;
+
+	if (length == 0 || length > HAKIOS_QRTR_MAX + sizeof(struct qrtr_header) + 16 ||
+	    (packet = kalloc_data(sizeof(*packet) + length, Z_WAITOK)) == NULL) {
+		return;
+	}
+	packet->next = NULL;
+	packet->length = (uint32_t)length;
+	memcpy(packet->data, data, length);
+	lck_mtx_lock(&glink_lock);
+	if (glink.last != NULL) {
+		glink.last->next = packet;
+	} else {
+		glink.first = packet;
+	}
+	glink.last = packet;
+	lck_mtx_unlock(&glink_lock);
+}
+
+void
+hakios_wifi_qrtr_carrier(int (*send)(const void *data, unsigned long length))
+{
+	qrtr_carrier = send;
+	if (send == NULL && qrtr_peer != 0) {
+		struct {
+			struct qrtr_header header;
+			struct qrtr_control control;
+		} bye = { { 1, QRTR_BYE, qrtr_peer, QRTR_CONTROL, 0, sizeof(struct qrtr_control), QRTR_US, QRTR_CONTROL },
+		          { .command = QRTR_BYE } };
+		hakios_wifi_qrtr_input(&bye, sizeof(bye));
+	}
+	if (send == NULL) {
+		qrtr_hellos = 0;
+	}
+}
+
 static void
 link_stop(void)
 {
@@ -3154,6 +3205,9 @@ step_exchange(void)
 bool
 hakios_wifi_radio_window(uint64_t *physical, uint64_t *size)
 {
+	if (qca6390_pcie_board()) {
+		return qca6390_pcie_bar(0, physical, size);
+	}
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN6750)) {
 		return false;
 	}
@@ -3372,7 +3426,7 @@ smmu_look(void)
  */
 #define RADIO_ADDRESSES         0xa0000000ull
 #define RADIO_ADDRESSES_SIZE    0x10000000u
-#define RADIO_TABLES            32              /* of 4K: the root, one of the second level, and 2 MB of addresses each other */
+#define RADIO_TABLES            64              /* of 4K: the root, one of the second level, and 2 MB of addresses each other */
 #define RADIO_PTE               (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11) /* a page; for requests of either
 	                                                                                  * privilege; shared, accessed, not
 	                                                                                  * global: Linux's for a device */
@@ -3779,12 +3833,18 @@ const uint8_t *
 hakios_wifi_driver_file(const char *name, uint64_t *size)
 {
 	const char *const files[][2] = { { "board.bin", hakios_board()->wifi.board_data }, { "regdb.bin", hakios_board()->wifi.regdb } };
+	static const char *const files_pci[][2] = { { "amss.bin", "amss.bin" }, { "m3.bin", "m3.bin" }, { "board.bin", "bdwlan.elf" }, { "regdb.bin", "regdb.bin" } };
 	const char *last = strrchr(name, '/');
 
 	last = last == NULL ? name : last + 1;
-	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
-		if (strcmp(last, files[i][0]) == 0) {
+	for (unsigned i = 0; !over_pci && i < sizeof(files) / sizeof(files[0]); i++) {
+		if (files[i][1] != NULL && strcmp(last, files[i][0]) == 0) {
 			return image_file(files[i][1], size);
+		}
+	}
+	for (unsigned i = 0; over_pci && i < sizeof(files_pci) / sizeof(files_pci[0]); i++) {
+		if (strcmp(last, files_pci[i][0]) == 0) {
+			return image_file(files_pci[i][1], size);
 		}
 	}
 	return NULL;
@@ -3892,6 +3952,129 @@ static bool(*const steps[])(void) = {
  * Where a run ends in order while the DSP runs (the run's time is up, the host asks for its
  * end), and when the steps are over: the DSP is stopped (dsp_shutdown()).
  */
+static LCK_GRP_DECLARE(pci_lck_grp, "wifi-pci");
+static LCK_MTX_DECLARE(pci_lock, &pci_lck_grp);
+static bool pci_up;
+
+static bool
+pci_link_thread(void)
+{
+	thread_t thread;
+	if (link_runs) return true;
+	qrtr_hellos = qrtr_in = qrtr_out = 0;
+	link_wanted = link_runs = true;
+	if (kernel_thread_start(link_thread, NULL, &thread) != KERN_SUCCESS) {
+		link_wanted = link_runs = false;
+		return false;
+	}
+	link_thread_is = thread;
+	thread_deallocate(thread);
+	return true;
+}
+
+static int
+pci_bring_up(uint64_t began)
+{
+	int error;
+	if (!qca6390_pcie_power(true)) {
+		tell("wifi: THE RADIO'S LINK DID NOT COME UP: no Wi-Fi\n");
+		say_kept();
+		return EIO;
+	}
+	tell("wifi: the radio's PCIe link is up, %llu ms in; now the driver\n", (now_us() - began) / 1000);
+	if (!pci_link_thread()) {
+		tell("wifi: no thread for the radio's link\n");
+		qca6390_pcie_power(false);
+		return ENOMEM;
+	}
+	if ((error = hakios_lx_start()) != 0) {
+		radio_space_faults();
+		tell("wifi: THE DRIVER DID NOT COME UP ON THE RADIO (%d)\n", error);
+		say_kept();
+		link_stop();
+		hakios_wifi_qrtr_carrier(NULL);
+		qca6390_pcie_power(false);
+		return error;
+	}
+	radio_space_faults();
+	pci_up = true;
+	return 0;
+}
+
+static void
+pci_down(const char *why)
+{
+	for (unsigned ms = 0; whole_runs && ms < 40000; ms += 10) {
+		sleep_ms(10);
+	}
+	lck_mtx_lock(&pci_lock);
+	if (pci_up) {
+		hakios_lx_stop();
+		pci_up = false;
+	}
+	link_stop();
+	hakios_wifi_qrtr_carrier(NULL);
+	qca6390_pcie_power(false);
+	radio_space_off();
+	lck_mtx_unlock(&pci_lock);
+	tell("wifi: the radio is off (%s)\n", why);
+}
+
+static void join_given(uint64_t began);
+
+static void
+pci_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	uint64_t began = now_us();
+	step = 15;
+	if (hakios_lx_prepare() != 0) {
+		tell("wifi: NO MEMORY FOR THE RADIO or no SMMU context: not brought up\n");
+		say_kept();
+		whole_runs = false;
+		thread_terminate(current_thread());
+	}
+	lck_mtx_lock(&pci_lock);
+	if (pci_bring_up(began) == 0) {
+		lck_mtx_unlock(&pci_lock);
+		tell("wifi: THE RADIO IS UP, %llu.%llu s after the kernel began on it\n",
+		    (now_us() - began) / 1000000, (now_us() - began) / 100000 % 10);
+		join_given(began);
+	} else {
+		lck_mtx_unlock(&pci_lock);
+	}
+	whole_runs = false;
+	thread_terminate(current_thread());
+}
+
+static void
+pci_init(void)
+{
+	uint64_t size = 0;
+	uint32_t loud = 0;
+	thread_t thread;
+
+	if (image_file("amss.bin", &size) == NULL || image_file("m3.bin", &size) == NULL ||
+	    image_file("bdwlan.elf", &size) == NULL) {
+		printf("wifi: wifi=1, but QCA6390 firmware (amss.bin, m3.bin, bdwlan.elf) is missing in /fw\n");
+		return;
+	}
+	over_pci = true;
+	whole = whole_runs = true;
+	quiet = !(PE_parse_boot_argn("wifi_loud", &loud, sizeof(loud)) && loud);
+	pause_ms = watch_seconds = 0;
+	new_from = STEPS + 1;
+	apps_smmu.phys = hakios_board()->smmu.apps;
+	hakios_qmi_set_transport(&qrtr_ops);
+	hakios_lx_net_early();
+	if (kernel_thread_start(pci_thread, NULL, &thread) != KERN_SUCCESS) {
+		whole_runs = false;
+		tell("wifi: no thread: the radio is not brought up\n");
+		return;
+	}
+	thread_deallocate(thread);
+	tell("wifi: the radio (QCA6390, PCIe) is being brought up beside the system's start (wifi=1)\n");
+}
+
 void
 hakios_wifi_stop(void)
 {
@@ -3916,6 +4099,10 @@ hakios_wifi_stop(void)
 		tell("wifi: the network is left before the radio goes off\n");
 	}
 	hakios_apple80211_summary();
+	if (over_pci) {
+		pci_down("the run is about to end");
+		return;
+	}
 	lck_mtx_lock(&dsp_lock);
 	if (dsp_started && !dirty) {
 		bool down = dsp_shutdown("the run is about to end");
@@ -3939,7 +4126,14 @@ hakios_wifi_stop(void)
 void
 hakios_wifi_quiesce(void)
 {
-	hakios_apple80211_summary();           /* (also when the run is ended from the phone: five fingers) */
+	hakios_apple80211_summary();
+	if (over_pci) {
+		qca6390_pcie_quiesce();
+		leaving = true;
+		new_from = ~0u;
+		radio_space_off();
+		return;
+	}           /* (also when the run is ended from the phone: five fingers) */
 	if (!dsp_started && !dirty) {
 		/* (with wifi=1 the radio is shown its memory before the DSP is started: a run that ends before that, or whose
 		 * bring-up gave up before it, leaves the mapping -- and the next kernel would find a match for the radio's stream
@@ -4093,6 +4287,10 @@ hakios_wifi_init(void)
 	}
 	if (last_step == 0 && on != 1) {
 		printf("wifi: wifi=%u is not understood: wifi=1 turns the radio on, wifi_step=N goes the first N steps of that\n", on);
+		return;
+	}
+	if (qca6390_pcie_board() && last_step == 0) {
+		pci_init();
 		return;
 	}
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN6750)) {

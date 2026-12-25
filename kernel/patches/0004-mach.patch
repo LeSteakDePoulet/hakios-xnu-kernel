@@ -255,7 +255,7 @@ diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
  	/* optionally call sync, to reduce lost logs on restart, avoid on recursive panic. Unsafe due to unbounded sync() duration */
  	if ((panic_options_mask & DEBUGGER_OPTION_SYNC_ON_PANIC_UNSAFE) && (CPUDEBUGGERCOUNT == 0)) {
  		sync_internal();
-@@ -1366,10 +1389,26 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+@@ -1366,10 +1389,32 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
  	__builtin_unreachable();
  }
  
@@ -278,14 +278,26 @@ diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 +			loader_log_putc('\n');
 +		}
 +	}
++	{
++		uint32_t _ph = 0;
++		if (PE_parse_boot_argn("panic_halt", &_ph, sizeof(_ph)) && _ph != 0) {
++			for (;;) { __builtin_arm_wfe(); }
++		}
++	}
 +	loader_return();
  	for (;;) {
  #if defined(__arm__) || defined(__arm64__)
  		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
-@@ -1390,6 +1429,7 @@ panic_stackshot_release_lock(void)
+@@ -1390,6 +1435,13 @@ panic_stackshot_release_lock(void)
  static void
  kdp_machine_reboot_type(unsigned int type, uint64_t debugger_flags)
  {
++	{
++		uint32_t _ph = 0;
++		if (PE_parse_boot_argn("panic_halt", &_ph, sizeof(_ph)) && _ph != 0) {
++			for (;;) { __builtin_arm_wfe(); }
++		}
++	}
 +	loader_return();
  	if ((type == kPEPanicRestartCPU) && (debugger_flags & DEBUGGER_OPTION_SKIP_PANICEND_CALLOUTS)) {
  		PEHaltRestart(kPEPanicRestartCPUNoCallouts);

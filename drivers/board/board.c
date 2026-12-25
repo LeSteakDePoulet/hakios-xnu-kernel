@@ -20,6 +20,7 @@
 #include "kernel.h"
 #include "board.h"
 #include "board_table.h"
+#include "bootdiag.c"
 
 static const struct hakios_board *found;
 static bool looked;
@@ -134,6 +135,7 @@ hakios_board_init(void)
 	if (ml_get_interrupts_enabled()) {
 		printf("%s", line);
 	}
+	hakios_bootdiag_init();
 }
 
 SYSCTL_NODE(_hw, OID_AUTO, board, CTLFLAG_RD | CTLFLAG_LOCKED, 0, "the board this kernel runs on");
