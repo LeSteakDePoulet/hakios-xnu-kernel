@@ -478,7 +478,7 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 #define MAX77705_REG_AVGCURR    0x0B
 #define MAX77705_REG_FULLCAP    0x10
 #define MAX77705_REG_CYCLES     0x17
-#define MAX77705_REG_CHG_INT_OK 0xB1
+#define MAX77705_REG_CHG_INT_OK 0xB2
 #define MAX77705_REG_CHG_CNFG02 0xB9
 #define MAX77705_REG_CHG_CNFG06 0xBD
 #define MAX77705_REG_CHG_CNFG09 0xC0
