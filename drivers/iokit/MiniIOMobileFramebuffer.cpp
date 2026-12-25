@@ -580,11 +580,12 @@ public:
 	size_t          fFlipBytes;
 	unsigned        fFlipCount, fFront, fPending;
 	volatile uint32_t * fPipeRegs;
+	volatile uint32_t * fPipe2Regs;
 	volatile uint32_t * fCtlRegs;
 	volatile uint32_t * fIntfRegs;
-	uint32_t        fPipePhys, fCtlPhys, fIntfPhys, fIntfIndex;
+	uint32_t        fPipePhys, fPipe2Phys, fCtlPhys, fIntfPhys, fIntfIndex;
 	IOBufferMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
-	uint32_t        fFlipBit;
+	uint32_t        fFlipBit, fPipe2Bit, fPipe2Delta;
 	uint32_t        fStatFlips, fStatFlipsOver, fStatUnderruns, fFlipChecks, fStatFlushPending;
 	/* scanout (gScanout): the window server's surface on the panel, or flushed and not yet taken (each held, and its
 	 * shownReading up, so that no GPU work draws into it while the controller may fetch it); the pipe as the firmware left it,
@@ -592,6 +593,7 @@ public:
 	MiniIOSurface * fFrontSurface;
 	MiniIOSurface * fPendingSurface;
 	uint32_t        fPipeSaved[13];
+	uint32_t        fPipe2Saved[13];
 	bool            fPipeScaled, fScanoutOK;
 	uint32_t        fScaledW, fScaledH, fScaledStride;
 	uint32_t        fStatScanned, fStatFlushLate;
@@ -1073,21 +1075,73 @@ IOMobileFramebuffer::flipStart(void)
 	fPipePhys = board->display.scanout_pipe;
 	fCtlPhys = board->display.ctl0;
 	fIntfPhys = board->display.intf;
-	/* (the interface's number in CTL_INTF_FLUSH: DPU 7's interfaces 0x1000 apart from 0x34000 in the display block) */
-	fIntfIndex = (board->display.intf & 0xfffff) >= 0x34000 ? ((board->display.intf & 0xfffff) - 0x34000) >> 12 : 1;
+	/* (the interface's number in CTL_INTF_FLUSH: DPU 6.0 SM8250/SM7250 interfaces are 0x800 apart from 0x6b000;
+	 * DPU 7.0 interfaces are 0x1000 apart from 0x34000) */
+	{
+		const uint32_t ioff = board->display.intf & 0xfffff;
+		fIntfIndex = ioff >= 0x6b000 ? (ioff - 0x6b000) >> 11 :
+		             ioff >= 0x34000 ? (ioff - 0x34000) >> 12 : 1;
+	}
 	if (fPipeRegs == NULL || fCtlRegs == NULL) {
 		IOLog("MiniIOMobileFramebuffer: flipping: the pipe's or the control path's registers not mapped: off\n");
 		return;
 	}
 	{
 		hakios_mmio_watch("the scanout pipe's SRC0_ADDR", fPipePhys + SSPP_SRC0_ADDR);
-		const uint32_t fetched = fPipeRegs[SSPP_SRC0_ADDR / 4];
+		uint32_t fetched = fPipeRegs[SSPP_SRC0_ADDR / 4];
 		hakios_mmio_watch(NULL, 0);
+
+		/* If VIG0 (0x0ae05000) isn't the boot scanout pipe on SM8250, also probe DMA0 (0x0ae25000, flush bit 11). */
+		if (fetched != (uint32_t) vinfo.v_physaddr && fPipePhys == 0x0ae05000u) {
+			volatile uint32_t * dma0 = (volatile uint32_t *) mapPhysical(0x0ae25000u, 0x1000, kIOMapInhibitCache);
+			if (dma0 != NULL) {
+				hakios_mmio_watch("DMA0 SRC0_ADDR", 0x0ae25000u + SSPP_SRC0_ADDR);
+				const uint32_t df = dma0[SSPP_SRC0_ADDR / 4];
+				hakios_mmio_watch(NULL, 0);
+				if (df == (uint32_t) vinfo.v_physaddr) {
+					IOLog("MiniIOMobileFramebuffer: flipping: found boot framebuffer on DMA0 (0x0ae25000, bit 11)\n");
+					fPipeRegs = dma0;
+					fPipePhys = 0x0ae25000u;
+					fFlipBit = 11;
+					fetched = df;
+				}
+			}
+		}
 
 		if (fetched != (uint32_t) vinfo.v_physaddr) {
 			IOLog("MiniIOMobileFramebuffer: flipping: the pipe at %#x fetches %#x, not the framebuffer at %#llx: off\n",
-			    board->display.scanout_pipe, fetched, (unsigned long long) vinfo.v_physaddr);
+			    fPipePhys, fetched, (unsigned long long) vinfo.v_physaddr);
 			return;
+		}
+		/* Source Split (e.g. SM8250 dual-pipe 540+540): probe sibling SSPP pipes for the right half. */
+		fPipe2Regs = NULL;
+		fPipe2Phys = 0;
+		fPipe2Bit = 0;
+		fPipe2Delta = 0;
+		static const struct { uint32_t phys; uint32_t bit; } sm8250Pipes[] = {
+			{ 0x0ae05000u, 0 }, { 0x0ae07000u, 1 }, { 0x0ae09000u, 2 }, { 0x0ae0b000u, 18 },
+			{ 0x0ae25000u, 11 }, { 0x0ae27000u, 12 }, { 0x0ae29000u, 24 }, { 0x0ae2b000u, 25 },
+		};
+		for (unsigned p = 0; p < sizeof(sm8250Pipes) / sizeof(sm8250Pipes[0]); p++) {
+			if (sm8250Pipes[p].phys == fPipePhys) {
+				continue;
+			}
+			volatile uint32_t * pr = (volatile uint32_t *) mapPhysical(sm8250Pipes[p].phys, 0x1000, kIOMapInhibitCache);
+			if (pr == NULL) {
+				continue;
+			}
+			hakios_mmio_watch("sibling SSPP SRC0_ADDR", sm8250Pipes[p].phys + SSPP_SRC0_ADDR);
+			const uint32_t pf = pr[SSPP_SRC0_ADDR / 4];
+			hakios_mmio_watch(NULL, 0);
+			if (pf >= (uint32_t) vinfo.v_physaddr && pf < (uint32_t) vinfo.v_physaddr + fRowBytes) {
+				fPipe2Regs = pr;
+				fPipe2Phys = sm8250Pipes[p].phys;
+				fPipe2Bit = sm8250Pipes[p].bit;
+				fPipe2Delta = pf - (uint32_t) vinfo.v_physaddr;
+				IOLog("MiniIOMobileFramebuffer: flipping: Source Split right pipe at %#x (bit %u, delta %#x)\n",
+				    fPipe2Phys, fPipe2Bit, fPipe2Delta);
+				break;
+			}
 		}
 	}
 	fIntfRegs = board->display.intf != 0 ? (volatile uint32_t *) mapPhysical(board->display.intf, 0x1000, kIOMapInhibitCache) : NULL;
@@ -1150,6 +1204,10 @@ IOMobileFramebuffer::flipStart(void)
 		for (unsigned i = 0; i < 13; i++) {
 			hakios_mmio_watch("the scanout pipe (saved)", fPipePhys + at[i]);
 			fPipeSaved[i] = fPipeRegs[at[i] / 4];
+			if (fPipe2Regs != NULL) {
+				hakios_mmio_watch("the right scanout pipe (saved)", fPipe2Phys + at[i]);
+				fPipe2Saved[i] = fPipe2Regs[at[i] / 4];
+			}
 			hakios_mmio_watch(NULL, 0);
 		}
 		IOLog("MiniIOMobileFramebuffer: flipping: the pipe as the firmware left it: size %#x xy %#x stride %u, pixel extension %#x %#x "
@@ -1192,33 +1250,48 @@ IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 	if (fPipeScaled && w == fScaledW && h == fScaledH && stride == fScaledStride) {
 		return;
 	}
-	for (uint32_t i = 0; i < 4; i++) {
-		pipeWrite(QSEED_PHASE_INIT_Y_H + 4 * i, 0, "qseed phase init");
+	auto setupPipe = [&](volatile uint32_t * regs, uint32_t phys, uint32_t srcX, uint32_t srcW, uint32_t dstW) {
+		auto pw = [&](uint32_t off, uint32_t val, const char * nm) {
+			hakios_mmio_watch(nm, phys + off);
+			regs[off / 4] = val;
+			hakios_mmio_watch(NULL, 0);
+		};
+		for (uint32_t i = 0; i < 4; i++) {
+			pw(QSEED_PHASE_INIT_Y_H + 4 * i, 0, "qseed phase init");
+		}
+		pw(QSEED_PHASE_STEP_Y_H, stepX, "qseed phase step y h");
+		pw(QSEED_PHASE_STEP_Y_V, stepY, "qseed phase step y v");
+		pw(QSEED_PHASE_STEP_UV_H, stepX, "qseed phase step uv h");
+		pw(QSEED_PHASE_STEP_UV_V, stepY, "qseed phase step uv v");
+		pw(QSEED_PRELOAD, 4u | 3u << 8 | 4u << 16 | 3u << 24, "qseed preload");
+		pw(QSEED_SRC_SIZE_Y_RGB_A, srcW | h << 16, "qseed source size");
+		pw(QSEED_SRC_SIZE_UV, srcW | h << 16, "qseed source size uv");
+		pw(QSEED_DST_SIZE, dstW | fPanelHeight << 16, "qseed destination size");
+		for (uint32_t c = 0; c < 3; c++) {
+			pw(SSPP_SW_PIX_EXT + 0x10 * c, 0, "pixel extension lr");
+			pw(SSPP_SW_PIX_EXT + 0x10 * c + 4, 0, "pixel extension tb");
+			pw(SSPP_SW_PIX_EXT + 0x10 * c + 8, h << 16 | srcW, "pixel extension request");
+		}
+		pw(SSPP_SRC_SIZE, h << 16 | srcW, "source size");
+		pw(SSPP_SRC_XY, srcX, "source xy");
+		pw(SSPP_SRC_YSTRIDE0, stride, "source stride");
+		pw(QSEED_OP_MODE, op, "qseed op mode");
+	};
+	if (fPipe2Regs != NULL) {
+		const uint32_t lw = w / 2, rw = w - lw;
+		const uint32_t ldst = fPanelWidth / 2, rdst = fPanelWidth - ldst;
+		setupPipe(fPipeRegs, fPipePhys, 0, lw, ldst);
+		setupPipe(fPipe2Regs, fPipe2Phys, lw, rw, rdst);
+	} else {
+		setupPipe(fPipeRegs, fPipePhys, 0, w, fPanelWidth);
 	}
-	pipeWrite(QSEED_PHASE_STEP_Y_H, stepX, "qseed phase step y h");
-	pipeWrite(QSEED_PHASE_STEP_Y_V, stepY, "qseed phase step y v");
-	pipeWrite(QSEED_PHASE_STEP_UV_H, stepX, "qseed phase step uv h");
-	pipeWrite(QSEED_PHASE_STEP_UV_V, stepY, "qseed phase step uv v");
-	pipeWrite(QSEED_PRELOAD, 4u | 3u << 8 | 4u << 16 | 3u << 24, "qseed preload");
-	pipeWrite(QSEED_SRC_SIZE_Y_RGB_A, w | h << 16, "qseed source size");
-	pipeWrite(QSEED_SRC_SIZE_UV, w | h << 16, "qseed source size uv");
-	pipeWrite(QSEED_DST_SIZE, fPanelWidth | fPanelHeight << 16, "qseed destination size");
-	for (uint32_t c = 0; c < 3; c++) {
-		pipeWrite(SSPP_SW_PIX_EXT + 0x10 * c, 0, "pixel extension lr");
-		pipeWrite(SSPP_SW_PIX_EXT + 0x10 * c + 4, 0, "pixel extension tb");
-		pipeWrite(SSPP_SW_PIX_EXT + 0x10 * c + 8, h << 16 | w, "pixel extension request");
-	}
-	pipeWrite(SSPP_SRC_SIZE, h << 16 | w, "source size");
-	pipeWrite(SSPP_SRC_XY, 0, "source xy");
-	pipeWrite(SSPP_SRC_YSTRIDE0, stride, "source stride");
-	pipeWrite(QSEED_OP_MODE, op, "qseed op mode");
 	fPipeScaled = true;
 	fScaledW = w;
 	fScaledH = h;
 	fScaledStride = stride;
 	if (fStatScanned == 0) {
 		IOLog("MiniIOMobileFramebuffer: scanout: the window server's %ux%u surfaces (stride %u) stretched to the panel by the pipe's "
-		    "scaler, phase steps %#x %#x\n", w, h, stride, stepX, stepY);
+		    "scaler%s, phase steps %#x %#x\n", w, h, stride, fPipe2Regs != NULL ? " (Source Split dual-pipe)" : "", stepX, stepY);
 	}
 }
 
@@ -1229,13 +1302,24 @@ IOMobileFramebuffer::pipeUnscaled(void)
 	if (!fPipeScaled) {
 		return;
 	}
-	pipeWrite(SSPP_SRC_SIZE, fPipeSaved[0], "source size");
-	pipeWrite(SSPP_SRC_XY, fPipeSaved[1], "source xy");
-	pipeWrite(SSPP_SRC_YSTRIDE0, fPipeSaved[2], "source stride");
-	for (uint32_t i = 0; i < 9; i++) {
-		pipeWrite(SSPP_SW_PIX_EXT + 0x10 * (i / 3) + 4 * (i % 3), fPipeSaved[3 + i], "pixel extension");
+	auto restorePipe = [&](volatile uint32_t * regs, uint32_t phys, const uint32_t * saved) {
+		auto pw = [&](uint32_t off, uint32_t val, const char * nm) {
+			hakios_mmio_watch(nm, phys + off);
+			regs[off / 4] = val;
+			hakios_mmio_watch(NULL, 0);
+		};
+		pw(SSPP_SRC_SIZE, saved[0], "source size");
+		pw(SSPP_SRC_XY, saved[1], "source xy");
+		pw(SSPP_SRC_YSTRIDE0, saved[2], "source stride");
+		for (uint32_t i = 0; i < 9; i++) {
+			pw(SSPP_SW_PIX_EXT + 0x10 * (i / 3) + 4 * (i % 3), saved[3 + i], "pixel extension");
+		}
+		pw(QSEED_OP_MODE, saved[12], "qseed op mode");
+	};
+	restorePipe(fPipeRegs, fPipePhys, fPipeSaved);
+	if (fPipe2Regs != NULL) {
+		restorePipe(fPipe2Regs, fPipe2Phys, fPipe2Saved);
 	}
-	pipeWrite(QSEED_OP_MODE, fPipeSaved[12], "qseed op mode");
 	fPipeScaled = false;
 }
 
@@ -1251,9 +1335,10 @@ IOMobileFramebuffer::flipSettle(void)
 	if (fPending != FLIP_NONE || fPendingSurface != NULL) {
 		bool taken = false;
 
+		const uint32_t flushMask = (1u << fFlipBit) | (fPipe2Regs != NULL ? (1u << fPipe2Bit) : 0u);
 		for (uint32_t waited = 0; waited < 250 && !taken; waited++) {          /* (25 ms: three refreshes) */
 			hakios_mmio_watch("ctl0 CTL_FLUSH (flipSettle)", fCtlPhys + CTL_FLUSH);
-			taken = (fCtlRegs[CTL_FLUSH / 4] & (1u << fFlipBit)) == 0;
+			taken = (fCtlRegs[CTL_FLUSH / 4] & flushMask) == 0;
 			hakios_mmio_watch(NULL, 0);
 			if (!taken) {
 				delay_for_interval(100, NSEC_PER_USEC);
@@ -1280,10 +1365,15 @@ IOMobileFramebuffer::flipSettle(void)
 		if (fFlipChecks < 30) {
 			IOLog("MiniIOMobileFramebuffer: flipping: AN UNDERRUN after %u flips (%s on the panel): undone, the firmware's buffer shown "
 			    "again\n", fFlipChecks, fFrontSurface != NULL ? "the window server's surface" : "a buffer of this driver's");
-			pipeUnscaled();
+			if (fPipe2Regs == NULL) {
+				pipeUnscaled();
+			}
 			fPipeRegs[SSPP_SRC0_ADDR / 4] = (uint32_t) fFlipPhys[0];
+			if (fPipe2Regs != NULL) {
+				fPipe2Regs[SSPP_SRC0_ADDR / 4] = (uint32_t) (fFlipPhys[0] + fPipe2Delta);
+			}
 			fCtlRegs[CTL_INTF_FLUSH / 4] = 1u << fIntfIndex;
-			fCtlRegs[CTL_FLUSH / 4] = (1u << fFlipBit) | CTL_FLUSH_INTF;
+			fCtlRegs[CTL_FLUSH / 4] = (1u << fFlipBit) | (fPipe2Regs != NULL ? (1u << fPipe2Bit) : 0u) | CTL_FLUSH_INTF;
 			fBase = fFlipVirt[0];
 			fFlipCount = 0;
 			loader_screen_shown(0);
@@ -1310,16 +1400,20 @@ IOMobileFramebuffer::flipBack(void)
 /* the new address into the pipe and its flush: the pipe's bit and the interface's (a video interface takes the flush at
  * its frame start: dpu_encoder_phys_vid flushes its interface with every frame, CTL_INTF_FLUSH first, then CTL_FLUSH) */
 static inline void
-flushAddress(volatile uint32_t * pipe, volatile uint32_t * ctl, uint32_t pipePhys, uint32_t ctlPhys, uint64_t address, uint32_t bit,
-    uint32_t intf)
+flushAddress(volatile uint32_t * pipe, volatile uint32_t * pipe2, volatile uint32_t * ctl, uint32_t pipePhys, uint32_t pipe2Phys,
+    uint32_t ctlPhys, uint64_t address, uint32_t bit, uint32_t bit2, uint32_t delta2, uint32_t intf)
 {
 	__builtin_arm_dsb(0xf); /* (the frame in memory before the pipe is told to fetch it) */
 	hakios_mmio_watch("the scanout pipe's SRC0_ADDR", pipePhys + SSPP_SRC0_ADDR);
 	pipe[SSPP_SRC0_ADDR / 4] = (uint32_t) address;
+	if (pipe2 != NULL) {
+		hakios_mmio_watch("the right scanout pipe's SRC0_ADDR", pipe2Phys + SSPP_SRC0_ADDR);
+		pipe2[SSPP_SRC0_ADDR / 4] = (uint32_t) (address + delta2);
+	}
 	hakios_mmio_watch("ctl0 CTL_INTF_FLUSH", ctlPhys + CTL_INTF_FLUSH);
 	ctl[CTL_INTF_FLUSH / 4] = 1u << intf;
 	hakios_mmio_watch("ctl0 CTL_FLUSH", ctlPhys + CTL_FLUSH);
-	ctl[CTL_FLUSH / 4] = (1u << bit) | CTL_FLUSH_INTF;
+	ctl[CTL_FLUSH / 4] = (1u << bit) | (pipe2 != NULL ? (1u << bit2) : 0u) | CTL_FLUSH_INTF;
 	__builtin_arm_dsb(0xf);
 	hakios_mmio_watch(NULL, 0);
 }
@@ -1329,7 +1423,7 @@ void
 IOMobileFramebuffer::flipShow(unsigned buffer)
 {
 	pipeUnscaled();
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
+	flushAddress(fPipeRegs, fPipe2Regs, fCtlRegs, fPipePhys, fPipe2Phys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fPipe2Bit, fPipe2Delta, fIntfIndex);
 	fPending = buffer;
 	fPendingSurface = NULL;
 	fStatFlips++;
@@ -1348,7 +1442,7 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	}
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
 	pipeScaled(held);
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex);
+	flushAddress(fPipeRegs, fPipe2Regs, fCtlRegs, fPipePhys, fPipe2Phys, fCtlPhys, address, fFlipBit, fPipe2Bit, 0, fIntfIndex);
 	fPending = FLIP_NONE;
 	fPendingSurface = held;
 	fStatFlips++;
