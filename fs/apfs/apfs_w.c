@@ -1176,11 +1176,33 @@ apfs_w_queues_full(struct apfs_w *w)
 			continue;
 		}
 		/*
-		 * What the commit adds itself: the internal pool's queue a block for every chunk bitmap and chunk-info
-		 * block it moves; the main queue the old blocks of what is written anew (a margin). The main queue's tree
-		 * is kept to half its limit.
+		 * What the commit adds itself: the internal pool's queue a block for every *dirty* chunk bitmap and
+		 * chunk-info block it will move (not every chunk in a large container); the main queue the old blocks
+		 * of what is written anew (a margin). The main queue's tree is kept to half its limit.
 		 */
-		extra = q == APFS_SFQ_IP ? w->chunk_count + w->cib_count + 8 : 512;
+		if (q == APFS_SFQ_IP) {
+			uint64_t dirty_bm = 0, dirty_cib = 0;
+
+			for (uint64_t c = 0; c < w->chunk_count; c++) {
+				if (w->chunk_bm[c] != NULL && w->chunk_bm[c]->dirty) {
+					dirty_bm++;
+				}
+			}
+			for (uint32_t c = 0; c < w->cib_count; c++) {
+				if (w->cib[c].dirty) {
+					dirty_cib++;
+				}
+			}
+			/* A dirty chunk bitmap also dirties its CIB during commit. */
+			if (dirty_cib + dirty_bm > w->cib_count) {
+				dirty_cib = w->cib_count;
+			} else {
+				dirty_cib += dirty_bm;
+			}
+			extra = dirty_bm + dirty_cib + 8;
+		} else {
+			extra = 512;
+		}
 		need = (w->fq[q].count + extra + per - 1) / per;
 		if (need > (q == APFS_SFQ_IP ? limit : (limit + 1) / 2)) {
 			return true;
@@ -1319,6 +1341,9 @@ apfs_w_io_done(struct apfs_w *w, struct apfs_wiolist *l, int err)
 {
 	if (l != NULL && err == 0 && l->xid > w->durable) {
 		w->durable = l->xid;
+		/* FS-05: reclaim free-queue entries from now-durable transactions so queues don't accumulate. */
+		(void)fq_flush(w, APFS_SFQ_IP);
+		(void)fq_flush(w, APFS_SFQ_MAIN);
 	}
 	io_free(l, w->bs);
 }

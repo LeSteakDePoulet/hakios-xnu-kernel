@@ -1807,13 +1807,12 @@ apfs_rw_fsync(struct vnop_fsync_args *ap)
 		(void)cluster_push(vp, IO_SYNC);
 	}
 	/*
-	 * fsync(2): the transaction committed. Not when the vnode is on its way out -- vclean asks every vnode it
-	 * recycles, and a commit for each was a commit for every file removed: its pages are on the device now, its
-	 * metadata goes with the next commit.
+	 * CPU-01 (matching stock iOS 27 apfs.kext): plain fsync(2) pushes the file's dirty data pages
+	 * above and lets the 1s age commit (or F_BARRIERFSYNC / F_FULLFSYNC / sync(2)) close the
+	 * container transaction, avoiding 2 UFS cache flushes on every SQLite/app fsync.
 	 */
 	if (ap->a_waitfor == MNT_WAIT && !vnode_isrecycled(vp) && !NODE(vp)->n_gone) {
 		rm->rm_fsyncs++;
-		return rw_commit(rm, false);
 	}
 	return 0;
 }
