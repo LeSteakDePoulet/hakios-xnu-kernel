@@ -3422,6 +3422,199 @@ MiniIOMobileFramebufferPanel(uint32_t * width, uint32_t * height)
 	*height = usable ? (uint32_t) vinfo.v_height : 0;
 }
 
+/*
+ * AppleARMBacklight: IOKit backlight child service for CoreBrightness / Control Center / Settings.
+ * Connects iOS 27 CoreBrightness ("brightness" 0..1000 and "brightness-nits" 16.16 fixed-point)
+ * to our board DCS backlight driver (bsd/dev/board/backlight.c).
+ */
+extern "C" uint32_t hakios_backlight_get_level(void);
+extern "C" void hakios_backlight_set_level(uint32_t level);
+
+#define kHakiosBLMaxLevel       1000u
+#define kHakiosBLMinNits        2u
+#define kHakiosBLMaxNits        500u
+
+class AppleARMBacklight : public IOService
+{
+	OSDeclareDefaultStructors(AppleARMBacklight);
+
+	bool fStaticPublished;
+
+public:
+	void publish(uint32_t level);
+	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+
+void
+AppleARMBacklight::publish(uint32_t level)
+{
+	if (level > kHakiosBLMaxLevel) {
+		level = kHakiosBLMaxLevel;
+	}
+	OSDictionary * b = OSDictionary::withCapacity(3);
+	OSDictionary * p = OSDictionary::withCapacity(1);
+	if (b != NULL && p != NULL) {
+		OSNumber * n;
+		n = OSNumber::withNumber(0ULL, 32);
+		b->setObject("min", n);
+		OSSafeReleaseNULL(n);
+		n = OSNumber::withNumber((unsigned long long) kHakiosBLMaxLevel, 32);
+		b->setObject("max", n);
+		OSSafeReleaseNULL(n);
+		n = OSNumber::withNumber((unsigned long long) level, 32);
+		b->setObject("value", n);
+		OSSafeReleaseNULL(n);
+		p->setObject("brightness", b);
+		setProperty("IODisplayParameters", p);
+	}
+	OSSafeReleaseNULL(b);
+	OSSafeReleaseNULL(p);
+
+	uint32_t nits = (level * kHakiosBLMaxNits) / kHakiosBLMaxLevel;
+	if (nits < kHakiosBLMinNits) {
+		nits = kHakiosBLMinNits;
+	}
+	if (!fStaticPublished) {
+		static const struct {
+			const char * key;
+			uint32_t     value;
+		} fixed[] = {
+			{ "MinNits", kHakiosBLMinNits },
+			{ "MaxNits", kHakiosBLMaxNits },
+			{ "MaxNitsPanel", kHakiosBLMaxNits },
+			{ "HardwareAccessibleMinNits", kHakiosBLMinNits },
+			{ "HardwareAccessibleMaxNits", kHakiosBLMaxNits },
+			{ "user-accessible-max-nits", kHakiosBLMaxNits << 16 },
+			{ "digital-dimming-min-nits", kHakiosBLMinNits << 16 },
+			{ "brightness-nits-cap", kHakiosBLMaxNits },
+			{ "DisplayPanelLuminanceMin", kHakiosBLMinNits },
+			{ "DisplayPanelLuminanceMid", kHakiosBLMaxNits / 2 },
+			{ "DisplayPanelLuminanceMax", kHakiosBLMaxNits },
+			{ "DisplayProductLuminanceMin", kHakiosBLMinNits },
+			{ "DisplayProductLuminanceMid", kHakiosBLMaxNits / 2 },
+			{ "DisplayProductLuminanceMax", kHakiosBLMaxNits },
+		};
+		for (unsigned i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++) {
+			setProperty(fixed[i].key, (unsigned long long) fixed[i].value, 32);
+		}
+		static const struct {
+			const char * key;
+			uint32_t     milli;
+		} cal[] = {
+			{ "current-for-max-backlight", 20000 },
+			{ "current-for-mid-backlight", 6200 },
+			{ "hardware-max-current-limit", 25000 },
+			{ "lMaxProduct", kHakiosBLMaxNits * 1000 },
+			{ "lMidProduct", 155000 },
+			{ "lMinProduct", kHakiosBLMinNits * 1000 },
+			{ "lMaxPanel", kHakiosBLMaxNits * 1000 },
+			{ "lMidPanel", 155000 },
+			{ "lMinPanel", kHakiosBLMinNits * 1000 },
+		};
+		OSDictionary * d = OSDictionary::withCapacity(sizeof(cal) / sizeof(cal[0]));
+		if (d != NULL) {
+			for (unsigned i = 0; i < sizeof(cal) / sizeof(cal[0]); i++) {
+				uint64_t q16 = ((uint64_t) cal[i].milli << 16) / 1000ULL;
+				OSNumber * n = OSNumber::withNumber(q16, 32);
+				if (n != NULL) {
+					d->setObject(cal[i].key, n);
+					n->release();
+				}
+			}
+			setProperty("backlight-calibration-parameters", d);
+			d->release();
+		}
+		fStaticPublished = true;
+	}
+	setProperty("brightness-nits", (unsigned long long) nits, 32);
+}
+
+IOReturn
+AppleARMBacklight::setProperties(OSObject * properties)
+{
+	OSDictionary * d = OSDynamicCast(OSDictionary, properties);
+	if (d == NULL) {
+		return kIOReturnBadArgument;
+	}
+	OSNumber * b = OSDynamicCast(OSNumber, d->getObject("brightness"));
+	if (b != NULL) {
+		int32_t v = (int32_t) b->unsigned32BitValue();
+		uint32_t level = v < 0 ? 0 : ((uint32_t) v > kHakiosBLMaxLevel ? kHakiosBLMaxLevel : (uint32_t) v);
+		static uint32_t logs;
+		if (logs++ < 8) {
+			IOLog("AppleARMBacklight: brightness -> %u\n", level);
+		}
+		hakios_backlight_set_level(level);
+		publish(level);
+		return kIOReturnSuccess;
+	}
+	OSNumber * bn = OSDynamicCast(OSNumber, d->getObject("brightness-nits"));
+	if (bn != NULL) {
+		uint64_t nits_q16 = bn->unsigned64BitValue();
+		uint64_t max_q16 = (uint64_t) kHakiosBLMaxNits << 16;
+		uint32_t level;
+		if (nits_q16 == 0) {
+			level = 0;
+		} else if (nits_q16 >= max_q16) {
+			level = kHakiosBLMaxLevel;
+		} else {
+			level = (uint32_t) ((nits_q16 * kHakiosBLMaxLevel) / max_q16);
+		}
+		static uint32_t nlogs;
+		if (nlogs++ < 8) {
+			IOLog("AppleARMBacklight: brightness-nits %llu.%02llu -> level %u\n",
+			    nits_q16 >> 16, ((nits_q16 & 0xffff) * 100) >> 16, level);
+		}
+		hakios_backlight_set_level(level);
+		publish(level);
+		return kIOReturnSuccess;
+	}
+	return kIOReturnSuccess;
+}
+
+static void
+publishBacklight(IOService * fb)
+{
+	uint32_t blMode = 0;
+
+	if (!PE_parse_boot_argn("backlight", &blMode, sizeof(blMode)) || blMode < 2) {
+		return;
+	}
+	AppleARMBacklight * bl = OSTypeAlloc(AppleARMBacklight);
+	if (bl != NULL && bl->init() && bl->attach(fb)) {
+		static const uint32_t mkt[101] = {
+			0x0020000u, 0x00232c1u, 0x002a4e6u, 0x0034888u, 0x00417c3u, 0x0050eecu, 0x0062b66u, 0x0076b31u,
+			0x008ccb2u, 0x00a4e94u, 0x00befb8u, 0x00daf24u, 0x00f8bfdu, 0x0118580u, 0x0139afeu, 0x015cbdcu,
+			0x0181788u, 0x01a7d7eu, 0x01cfd47u, 0x01f9670u, 0x0224892u, 0x025134bu, 0x027f63fu, 0x02af118u,
+			0x02e0386u, 0x0312d3bu, 0x0346defu, 0x037c55du, 0x03b3344u, 0x03eb765u, 0x0425185u, 0x046016au,
+			0x049c6dfu, 0x04da1aeu, 0x05191a5u, 0x0559695u, 0x059b04eu, 0x05ddea4u, 0x062216cu, 0x066787cu,
+			0x06ae3abu, 0x06f62d3u, 0x073f5cfu, 0x0789c78u, 0x07d56acu, 0x0822449u, 0x087052du, 0x08bf938u,
+			0x091004au, 0x0961a44u, 0x09b4709u, 0x0a0867bu, 0x0a5d87fu, 0x0ab3cf9u, 0x0b0b3cdu, 0x0b63ce1u,
+			0x0bbd81du, 0x0c18566u, 0x0c744a4u, 0x0cd15c0u, 0x0d2f8a2u, 0x0d8ed32u, 0x0def35cu, 0x0e50b08u,
+			0x0eb3421u, 0x0f16e92u, 0x0f7ba47u, 0x0fe172cu, 0x104852cu, 0x10b0435u, 0x1119432u, 0x1183512u,
+			0x11ee6c2u, 0x125a930u, 0x12c7c4bu, 0x1336000u, 0x13a5440u, 0x14158f8u, 0x1486e1au, 0x14f9393u,
+			0x156c955u, 0x15e0f50u, 0x1656573u, 0x16ccbb1u, 0x17441fau, 0x17bc840u, 0x1835e73u, 0x18b0486u,
+			0x192ba6au, 0x19a8012u, 0x1a25570u, 0x1aa3a77u, 0x1b22f18u, 0x1ba3348u, 0x1c246fau, 0x1ca6a1fu,
+			0x1d29cadu, 0x1dade97u, 0x1e32fd0u, 0x1eb904cu, 0x1f40000u,
+		};
+		bl->setProperty("backlight-control", true);
+		bl->setProperty("new-backlight-architecture", true);
+		OSData * mktd = OSData::withBytes(mkt, sizeof(mkt));
+		if (mktd != NULL) {
+			bl->setProperty("backlight-marketing-table", mktd);
+			mktd->release();
+		}
+		uint32_t level = hakios_backlight_get_level();
+		bl->publish(level);
+		bl->registerService();
+		fb->setProperty("IOMFBBrightnessLevel", 1ULL << 16, 32);
+		IOLog("AppleARMBacklight: published for backlight=%u (level %u)\n", blMode, level);
+	}
+	OSSafeReleaseNULL(bl);
+}
+
 void
 MiniIOMobileFramebufferStart(IOService * provider)
 {
@@ -3434,6 +3627,7 @@ MiniIOMobileFramebufferStart(IOService * provider)
 	if (fb->start(provider)) {
 		publishDisplayNode();
 		publishAccelerator(provider);
+		publishBacklight(fb);
 	} else {
 		fb->detach(provider);
 	}

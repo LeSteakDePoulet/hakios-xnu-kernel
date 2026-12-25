@@ -634,6 +634,24 @@ hakios_backlight_set_cap(uint32_t level)
 	}
 }
 
+/* IOKit AppleARMBacklight (MiniIOMobileFramebuffer.cpp): read/write the 0..1000 level */
+uint32_t
+hakios_backlight_get_level(void)
+{
+	return user_level;
+}
+
+void
+hakios_backlight_set_level(uint32_t level)
+{
+	level = level > BL_LEVEL_MAX ? BL_LEVEL_MAX : level;
+	user_level = level;
+	if (automatic) {
+		auto_offset = (int32_t)level - (int32_t)bl_auto_level(ambient_mlx);
+	}
+	bl_poke();
+}
+
 /* a light sensor's reading */
 void
 hakios_als_report(uint32_t millilux, const char *source)

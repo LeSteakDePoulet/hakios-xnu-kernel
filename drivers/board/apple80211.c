@@ -144,7 +144,7 @@ struct apple80211_scan_request {
 	uint32_t short_ssid, unused_3;
 };
 
-/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 1164 bytes */
+/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 2280 bytes (0x8e8) on iOS 27 */
 struct apple80211_scan_result {
 	uint32_t version;
 	struct apple80211_channel channel;
@@ -158,7 +158,10 @@ struct apple80211_scan_result {
 	uint32_t age_ms;
 	uint8_t flags, unused_2;
 	uint16_t elements_length;               /* comes in as the room there is */
-	uint8_t elements[1024];
+	uint8_t elements[2048];
+	uint8_t reserved_27[0x8d0 - (0x8c + 2048)];
+	uint64_t timestamp;                     /* +0x8d0: CLOCK_MONOTONIC_RAW ns (CoreWiFi CWFScanResult age) */
+	uint8_t tail_27[0x8e8 - 0x8d8];
 };
 
 /* ASSOCIATE (20): 592 bytes; of what follows the key (the RSN element wifid built, flags) nothing is used */
@@ -233,9 +236,10 @@ _Static_assert(sizeof(struct apple80211_channels_info) == 10016 && offsetof(stru
 _Static_assert(sizeof(struct apple80211_scan_request) == 5456 && offsetof(struct apple80211_scan_request, channels) == 0x48 &&
     offsetof(struct apple80211_scan_request, flags) == 0x1308 && offsetof(struct apple80211_scan_request, names) == 0x1318,
     "the scan request as Darwin 16.5 has it");
-_Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
-    offsetof(struct apple80211_scan_result, age_ms) == 0x84 && offsetof(struct apple80211_scan_result, elements) == 0x8c,
-    "a scan's result as Darwin 16.5 has it");
+_Static_assert(sizeof(struct apple80211_scan_result) == 2280 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
+    offsetof(struct apple80211_scan_result, age_ms) == 0x84 && offsetof(struct apple80211_scan_result, elements) == 0x8c &&
+    offsetof(struct apple80211_scan_result, timestamp) == 0x8d0,
+    "a scan's result as Darwin 27 has it");
 
 /* Apple80211's events (APPLE80211_M_...) */
 enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
@@ -274,6 +278,7 @@ static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join Darwin asked for: 0 while it runs, then Apple80211's number */
+static char     country_code[3] = "US";         /* last COUNTRY_CODE set by wifid (ioctl 51) */
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
@@ -357,6 +362,12 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	result->ssid_length = (uint8_t)bss_ssid_length(bss);
 	memcpy(result->ssid, bss->ssid, result->ssid_length);
 	result->age_ms = bss->age_ms;
+	{
+		uint64_t now_ns = 0, age_ns = (uint64_t)bss->age_ms * NSEC_PER_MSEC;
+
+		absolutetime_to_nanoseconds(mach_continuous_time(), &now_ns);
+		result->timestamp = now_ns > age_ns ? now_ns - age_ns : now_ns;
+	}
 	result->elements_length = (uint16_t)(elements <= room ? elements : 0);
 	memcpy(result->elements, bss->elements, result->elements_length);
 	/* the rates it says it has (elements 1 and 50: units of 500 kbit/s, the top bit marks the ones everybody must have) */
@@ -483,8 +494,13 @@ get(struct apple80211req *request)
 	case 51: {                              /* the regulatory country the radio keeps to: three bytes, the code and a NUL */
 		char code[3] = { 0 };
 
-		if (!hakios_sta_country(code) || request->req_len < 2) {
-			return ENXIO;
+		if (request->req_len < 2) {
+			return EINVAL;
+		}
+		if (!hakios_sta_country(code)) {
+			lck_mtx_lock(&apple80211_lock);
+			memcpy(code, country_code, sizeof(code));
+			lck_mtx_unlock(&apple80211_lock);
 		}
 		return give(request, code, sizeof(code));
 	}
@@ -783,6 +799,22 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 10:
 		return set_scan(request, said, said_size);
+	case 51: {                              /* COUNTRY_CODE: { u32 version; char cc[3]; } */
+		struct {
+			uint32_t version;
+			char     cc[4];
+		} asked;
+
+		if (request->req_len >= 6 && copyin(request->req_data, &asked, 6) == 0 &&
+		    asked.cc[0] >= 'A' && asked.cc[0] <= 'Z' && asked.cc[1] >= 'A' && asked.cc[1] <= 'Z') {
+			lck_mtx_lock(&apple80211_lock);
+			country_code[0] = asked.cc[0];
+			country_code[1] = asked.cc[1];
+			country_code[2] = '\0';
+			lck_mtx_unlock(&apple80211_lock);
+		}
+		return 0;
+	}
 	/*
 	 * What wifid tells the driver of the phone around it, to be taken and acted on as the driver can: the display on or
 	 * off (365), on a charger or not (483), the foreground application's state (485), the device's orientation (571),
@@ -885,20 +917,27 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		lck_mtx_unlock(&apple80211_lock);
 		post(EVENT_SCAN_DONE, NULL, 0);
 		break;
-	case HAKIOS_STA_JOIN_DONE:
+	case HAKIOS_STA_JOIN_DONE: {
 		/*
 		 * Only the end of a join Darwin asked for is its outcome: one the kernel asked for itself (its own network, as
 		 * the radio comes on, after it was lost, or after Darwin's join failed) would be taken for that of Darwin's,
 		 * as joined when it failed. Darwin hears of those by the link's events.
+		 *
+		 * iOS 27 (IO80211 _eventRead): ASSOC_DONE payload is a 540-byte record; all-zero
+		 * tells IO80211 to query request 21 (ASSOC_RESULT) for join_result.
 		 */
+		static const uint8_t assoc_record[540];
+
 		if (!hakios_sta_join_by_darwin()) {
 			break;
 		}
 		lck_mtx_lock(&apple80211_lock);
 		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
+		wakeup(&join_result);
 		lck_mtx_unlock(&apple80211_lock);
-		post(EVENT_ASSOC_DONE, NULL, 0);
+		post(EVENT_ASSOC_DONE, assoc_record, sizeof(assoc_record));
 		break;
+	}
 	case HAKIOS_STA_LINK: {
 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
 			                                .reason = status != 1 && status != 0 ? 4 : 0 };      /* (4: gone, not asked) */
