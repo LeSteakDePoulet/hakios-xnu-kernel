@@ -479,6 +479,9 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 #define MAX77705_REG_FULLCAP    0x10
 #define MAX77705_REG_CYCLES     0x17
 #define MAX77705_REG_CHG_INT_OK 0xB2
+#define MAX77705_REG_CHG_DTLS01 0xB4
+#define MAX77705_REG_CHG_CNFG00 0xB7
+#define MAX77705_REG_CHG_CNFG01 0xB8
 #define MAX77705_REG_CHG_CNFG02 0xB9
 #define MAX77705_REG_CHG_CNFG06 0xBD
 #define MAX77705_REG_CHG_CNFG09 0xC0
@@ -486,9 +489,15 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 #define MAX77705_AICL_OK        0x80u   /* BIT(7): 1 = input voltage OK, 0 = AICL drooping */
 
 static int battery_chg_ok_val = -1;
+static int battery_chg_dtls_val = -1;
+static int battery_chg_cnfg00_val = -1;
 static int battery_ilim_ma = 0;
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_chg_ok, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &battery_chg_ok_val, 0, "MAX77705 CHG_INT_OK (0xB1) raw register value");
+    &battery_chg_ok_val, 0, "MAX77705 CHG_INT_OK (0xB2) raw register value");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_chg_dtls, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_chg_dtls_val, 0, "MAX77705 CHG_DTLS_01 (0xB4) raw register value (low nibble: 1=CC, 2=CV, 3=TO, 4=done, 8=off, 0xB=WDT)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_chg_cnfg00, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_chg_cnfg00_val, 0, "MAX77705 CHG_CNFG_00 (0xB7) raw register value (MODE[3:0]=5 CHG+BUCK, WDTEN[4]=0)");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_ilim_ma, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_ilim_ma, 0, "MAX77705 CHGIN_ILIM target input current limit in mA");
 
@@ -575,6 +584,13 @@ max77705_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			(void)max77705_read16(&bus, MAX77705_FG_ADDR, MAX77705_REG_REPCAP, &rep_raw);
 			(void)max77705_read16(&bus, MAX77705_FG_ADDR, MAX77705_REG_CYCLES, &cyc_raw);
 			bool has_chg = max77705_read8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_INT_OK, &chg_ok) && chg_ok != 0xffu;
+			uint8_t chg_dtls = 0, chg_cnfg00 = 0;
+			if (has_chg) {
+				if (max77705_read8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_DTLS01, &chg_dtls))
+					battery_chg_dtls_val = (int)chg_dtls;
+				if (max77705_read8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_CNFG00, &chg_cnfg00))
+					battery_chg_cnfg00_val = (int)chg_cnfg00;
+			}
 			battery_chg_ok_val = has_chg ? (int)chg_ok : -1;
 
 			int32_t pct100 = (int32_t)(((uint64_t)soc_raw * 10000ULL) >> 8) / 100;
@@ -586,14 +602,28 @@ max77705_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			/* Check CHGIN_OK (BIT 6 = 0x40) only; ignore WCIN_OK floating bit */
 			int32_t external = (has_chg && (chg_ok & MAX77705_CHGIN_OK) != 0) || (!has_chg && i_ua > 20000) ? 1 : 0;
 
-			/* Raise MAX77705 input current limit from 500 mA SDP default to 1500 mA with AICL backoff */
+			/*
+			 * Configure MAX77705 charger per mainline max77705_charger_initialize():
+			 *  - Unlock CHGPROT (0x0C) + clear expired watchdog WDTCLR (0x01) in CHG_CNFG_06 (0xBD)
+			 *  - Disable fast-charge timer / restart / prequal in CHG_CNFG_01 (0xB8 = 0x30)
+			 *  - Enable Charger + Buck (MODE=0x05) and disable watchdog (WDTEN=0) in CHG_CNFG_00 (0xB7)
+			 *  - Set 2000 mA fast-charge CC limit in CHG_CNFG_02 (0xB9)
+			 *  - Set 1500 mA CHGIN_ILIM (CHGIN_EN=0x80) in CHG_CNFG_09 (0xC0) with AICL backoff
+			 */
 			if (has_chg && external) {
 				if ((chg_ok & MAX77705_AICL_OK) == 0 && target_ilim_ma > 500) {
 					target_ilim_ma -= 100;
 				}
-				if (applied_ilim_ma != target_ilim_ma) {
+				uint8_t chg_state = chg_dtls & 0x0Fu;
+				bool need_reinit = (applied_ilim_ma != target_ilim_ma) ||
+				                   ((chg_cnfg00 & 0x1Fu) != 0x05u) ||
+				                   (pct100 < 9900 && (chg_state == 0x08u || chg_state == 0x0Bu));
+				if (need_reinit) {
 					uint8_t cnfg02 = 0;
-					(void)max77705_write8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_CNFG06, 0x0Cu);
+					(void)max77705_write8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_CNFG06, 0x0Du);
+					(void)max77705_write8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_CNFG01, 0x30u);
+					(void)max77705_write8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_CNFG00,
+					    (uint8_t)((chg_cnfg00 & 0xE0u) | 0x05u));
 					if (max77705_read8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_CNFG02, &cnfg02)) {
 						(void)max77705_write8(&bus, MAX77705_CHG_ADDR, MAX77705_REG_CHG_CNFG02,
 						    (uint8_t)((cnfg02 & 0xC0u) | (2000u / 50u)));
